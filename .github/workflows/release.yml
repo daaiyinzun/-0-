@@ -1,0 +1,68 @@
+name: build-and-release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -v
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\validate_powershell.ps1
+      - name: Build portable EXE
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check pyinstaller==6.21.0
+          python -m PyInstaller --onefile --clean --windowed --name codex-thread-doctor --manifest .\windows\codex-thread-doctor.manifest doctor_gui.py
+          python -m PyInstaller --onefile --clean --console --name codex-thread-doctor-cli --manifest .\windows\codex-thread-doctor.manifest codex_thread_doctor.py
+          $hashLines = @(
+            ((Get-FileHash .\dist\codex-thread-doctor.exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  codex-thread-doctor.exe'),
+            ((Get-FileHash .\dist\codex-thread-doctor-cli.exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  codex-thread-doctor-cli.exe')
+          )
+          $hashLines | Set-Content .\dist\SHA256SUMS.txt -Encoding ascii
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-thread-doctor-windows
+          if-no-files-found: error
+          path: |
+            dist/codex-thread-doctor.exe
+            dist/codex-thread-doctor-cli.exe
+            dist/SHA256SUMS.txt
+            install.ps1
+            uninstall.ps1
+            README.md
+            LICENSE
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: windows-exe
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: codex-thread-doctor-windows
+          path: release
+      - name: Attach files to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" release/* --clobber
