@@ -30,26 +30,31 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --disable-pip-version-check pyinstaller==6.21.0
-          python -m PyInstaller --onefile --clean --windowed --name codex-thread-doctor --manifest .\windows\codex-thread-doctor.manifest doctor_gui.py
+          python -m PyInstaller --onefile --clean --windowed --name codex-thread-doctor-gui --manifest .\windows\codex-thread-doctor.manifest doctor_gui.py
           python -m PyInstaller --onefile --clean --console --name codex-thread-doctor-cli --manifest .\windows\codex-thread-doctor.manifest codex_thread_doctor.py
+          Move-Item .\dist\codex-thread-doctor-gui.exe '.\dist\双端对话记录修复器-0.4.0.exe'
+          $advanced = '.\dist\advanced'
+          New-Item -ItemType Directory -Force -Path (Join-Path $advanced 'docs') | Out-Null
+          Copy-Item .\dist\codex-thread-doctor-cli.exe $advanced
+          Copy-Item .\install.ps1, .\uninstall.ps1, .\LICENSE, .\THIRD_PARTY_NOTICES.md $advanced
+          Copy-Item .\docs\advanced.md (Join-Path $advanced 'docs')
+          $cliHash = (Get-FileHash (Join-Path $advanced 'codex-thread-doctor-cli.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          ($cliHash + '  codex-thread-doctor-cli.exe') | Set-Content (Join-Path $advanced 'SHA256SUMS.txt') -Encoding ascii
+          Compress-Archive -Path (Join-Path $advanced '*') -DestinationPath '.\dist\双端对话记录修复器-0.4.0-高级工具.zip' -Force
           $hashLines = @(
-            ((Get-FileHash .\dist\codex-thread-doctor.exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  codex-thread-doctor.exe'),
-            ((Get-FileHash .\dist\codex-thread-doctor-cli.exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  codex-thread-doctor-cli.exe')
+            ((Get-FileHash '.\dist\双端对话记录修复器-0.4.0.exe' -Algorithm SHA256).Hash.ToLowerInvariant() + '  双端对话记录修复器-0.4.0.exe'),
+            ((Get-FileHash '.\dist\双端对话记录修复器-0.4.0-高级工具.zip' -Algorithm SHA256).Hash.ToLowerInvariant() + '  双端对话记录修复器-0.4.0-高级工具.zip')
           )
-          $hashLines | Set-Content .\dist\SHA256SUMS.txt -Encoding ascii
+          [IO.File]::WriteAllLines('.\dist\SHA256SUMS.txt', $hashLines, [Text.UTF8Encoding]::new($false))
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: codex-thread-doctor-windows
           if-no-files-found: error
           path: |
-            dist/codex-thread-doctor.exe
-            dist/codex-thread-doctor-cli.exe
+            dist/双端对话记录修复器-0.4.0.exe
+            dist/双端对话记录修复器-0.4.0-高级工具.zip
             dist/SHA256SUMS.txt
-            install.ps1
-            uninstall.ps1
-            README.md
-            LICENSE
 
   github-release:
     if: startsWith(github.ref, 'refs/tags/')

@@ -4,26 +4,29 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 if os.name == "nt":
     import msvcrt
 
 
-VERSION = "0.3.0"
-REPORT_SCHEMA_VERSION = 1
+VERSION = "0.4.0"
+REPORT_SCHEMA_VERSION = 2
 EXIT_CODES = {"healthy": 0, "warning": 10, "repairable": 20, "unsupported": 30, "failed": 40}
 ALLOWED_SOURCE_KINDS = {"cli", "vscode", "exec", "appServer", "custom", "unknown"}
 EXPECTED_THREAD_COLUMNS = {
@@ -41,6 +44,24 @@ BACKUP_FILE_NAMES = {
     "global_state": ".codex-global-state.json",
     "config": "config.toml",
 }
+AUDIT_CATEGORIES = (
+    "active_unmapped_projectless",
+    "archived_remote_threads",
+    "subagent_threads",
+    "project_membership_mismatch",
+    "mobile_source_missing",
+    "live_state_conflicts",
+)
+MOBILE_RESCUE_PROMPT = (
+    "è¯·è¿æ¥å½“å‰è´¦å·å·²é…å¯¹çš„ Windows ä¸»æœºï¼Œåªè¯»æ£€æŸ¥æœ€è¿‘24å°æ—¶å†…çš„ Codex ä»»åŠ¡æ˜¯å¦å­˜åœ¨æºè®°å½•ã€"
+    "å½’æ¡£å¼‚å¸¸ã€é¡¹ç›®å½’å±å¼‚å¸¸æˆ–æ´¾ç”Ÿç´¢å¼•ç¼ºå¤±ã€‚å…ˆè¿”å›è„±æ•æŠ¥å‘Šï¼Œä¸ä¿®æ”¹æ–‡ä»¶ï¼Œä¸æ¢å¤å½’æ¡£ï¼Œ"
+    "ä¸åˆ›å»ºå‰¯æœ¬ï¼Œç­‰å¾…æˆ‘ç¡®è®¤ã€‚"
+)
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+MAX_ATTACHMENT_BATCH_BYTES = 100 * 1024 * 1024
+SELF_WRITE_TTL_SECONDS = 30.0
+CATALOG_TIMESTAMP_TOLERANCE_SECONDS = 0.0015
+_SELF_WRITES: dict[str, tuple[str, float]] = {}
 
 
 class DoctorError(RuntimeError):
@@ -49,6 +70,12 @@ class DoctorError(RuntimeError):
 
 class UnsupportedSchema(DoctorError):
     pass
+
+
+class LiveStateConflict(DoctorError):
+    """Codex kept replacing a live state file after bounded merge retries."""
+
+    code = "live_state_conflict"
 
 
 @dataclass(frozen=True)
@@ -63,6 +90,16 @@ class ThreadRow:
     git_branch: str | None
     missing_desktop_registration: bool
     rollout_path: str | None
+    thread_source: str | None = "user"
+    archived: bool = False
+
+
+@dataclass(frozen=True)
+class FileSnapshot:
+    exists: bool
+    mtime_ns: int
+    size: int
+    digest: str
 
 
 def utc_now() -> str:
@@ -76,6 +113,25 @@ def default_codex_home() -> Path:
 def default_data_home() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
     return base / "CodexThreadDoctor"
+
+
+def version_tuple(value: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", value.strip())
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def detect_local_update(directory: Path, current: str = VERSION) -> str | None:
+    """Read an optional local notice; never downloads or opens anything."""
+    path = directory / "latest-version.txt"
+    try:
+        available = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    current_tuple = version_tuple(current)
+    available_tuple = version_tuple(available)
+    if current_tuple is None or available_tuple is None or available_tuple <= current_tuple:
+        return None
+    return available
 
 
 def redact_text(value: object) -> str:
@@ -187,7 +243,21 @@ def source_kind(value: str | None) -> str:
     return value if value in ALLOWED_SOURCE_KINDS else "unknown"
 
 
-def read_source_threads(state_db: Path) -> tuple[list[ThreadRow], list[str]]:
+def _is_subagent_source(thread_source: str | None, source: str | None) -> bool:
+    if thread_source == "subagent":
+        return True
+    if not source or not source.lstrip().startswith("{"):
+        return False
+    try:
+        payload = json.loads(source)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and "subagent" in payload
+
+
+def read_thread_inventory(
+    state_db: Path,
+) -> tuple[list[ThreadRow], list[ThreadRow], list[ThreadRow]]:
     with closing(connect_ro(state_db)) as con:
         columns = table_columns(con, "threads")
         missing = EXPECTED_THREAD_COLUMNS - columns
@@ -202,34 +272,52 @@ def read_source_threads(state_db: Path) -> tuple[list[ThreadRow], list[str]]:
                    {created_ms}, {updated_ms}, cwd, source, model_provider,
                    git_branch, archived, thread_source, {rollout}
             FROM threads
-            WHERE thread_source = 'user'
-               OR (thread_source IS NULL AND source NOT LIKE '{{%')
             ORDER BY updated_at ASC, id ASC
             """
         ).fetchall()
 
     active: list[ThreadRow] = []
-    archived: list[str] = []
+    archived: list[ThreadRow] = []
+    subagents: list[ThreadRow] = []
     for row in rows:
-        if int(row["archived"] or 0):
-            archived.append(str(row["id"]))
+        raw_source = str(row["source"] or "")
+        row_thread_source = str(row["thread_source"]) if row["thread_source"] else None
+        is_subagent = _is_subagent_source(row_thread_source, raw_source)
+        is_user_compatible = row_thread_source == "user" or (
+            row_thread_source is None and not raw_source.lstrip().startswith("{")
+        )
+        if not is_subagent and not is_user_compatible:
             continue
         cwd = normalize_cwd(row["cwd"])
         created = float(row["created_at_ms"] or 0) / 1000 or float(row["created_at"] or 0)
         updated = float(row["updated_at_ms"] or 0) / 1000 or float(row["updated_at"] or 0)
-        active.append(ThreadRow(
+        item = ThreadRow(
             thread_id=str(row["id"]),
             title=normalize_title(row["title"], row["first_user_message"], cwd),
             created_at=created,
             updated_at=updated,
             cwd=cwd,
-            source_kind=source_kind(row["source"]),
+            source_kind=source_kind(raw_source),
             model_provider=str(row["model_provider"] or ""),
             git_branch=row["git_branch"],
-            missing_desktop_registration=row["thread_source"] is None,
+            missing_desktop_registration=row_thread_source is None,
             rollout_path=str(row["rollout_path"]) if row["rollout_path"] else None,
-        ))
-    return active, archived
+            thread_source=row_thread_source,
+            archived=bool(row["archived"]),
+        )
+        if is_subagent:
+            subagents.append(item)
+        elif item.archived:
+            archived.append(item)
+        else:
+            active.append(item)
+    return active, archived, subagents
+
+
+def read_source_threads(state_db: Path) -> tuple[list[ThreadRow], list[str]]:
+    """Compatibility wrapper used by the index repair path."""
+    active, archived, _ = read_thread_inventory(state_db)
+    return active, [thread.thread_id for thread in archived]
 
 
 def catalog_path(codex_home: Path) -> Path:
@@ -289,6 +377,84 @@ def looks_like_generated_projectless(cwd: str, root: str) -> bool:
     return len(parts) >= 2 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", parts[0]) is not None
 
 
+def string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item]
+
+
+def string_values(value: Any) -> list[str]:
+    if not isinstance(value, dict):
+        return []
+    return [item for item in value.values() if isinstance(item, str) and item]
+
+
+def catalog_timestamps_match(left: Any, right: float) -> bool:
+    return abs(float(left or 0) - right) <= CATALOG_TIMESTAMP_TOLERANCE_SECONDS
+
+
+def registered_project_roots(global_state: dict[str, Any] | None) -> set[str]:
+    if not global_state:
+        return set()
+    return set(string_list(global_state.get("electron-saved-workspace-roots")))
+
+
+def configured_projectless_roots(global_state: dict[str, Any] | None) -> set[str]:
+    if not global_state:
+        return set()
+    project_roots = registered_project_roots(global_state)
+    roots = set(string_values(global_state.get("thread-workspace-root-hints")))
+    return {root for root in roots if root not in project_roots}
+
+
+def is_registered_project_path(cwd: str, project_roots: set[str]) -> bool:
+    return any(path_is_under(cwd, root) for root in project_roots)
+
+
+def choose_projectless_root(
+    thread: ThreadRow,
+    global_state: dict[str, Any],
+    explicit_root: Path | None = None,
+) -> str | None:
+    if explicit_root is not None:
+        return str(explicit_root)
+    roots = configured_projectless_roots(global_state)
+    nested = choose_workspace_root(thread.cwd, roots)
+    if nested:
+        return nested
+    if len(roots) == 1:
+        return next(iter(roots))
+    return None
+
+
+def safe_task_directory_name(title: str, limit: int = 80) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]', "-", title)
+    cleaned = " ".join(cleaned.split()).strip(" .")
+    if not cleaned:
+        cleaned = "Codexä»»åŠ¡"
+    return cleaned[:limit].rstrip(" .") or "Codexä»»åŠ¡"
+
+
+def planned_projectless_output(
+    thread: ThreadRow,
+    root: str,
+    reserved: set[str],
+) -> Path:
+    try:
+        stamp = datetime.fromtimestamp(thread.created_at).astimezone().strftime("%Y-%m-%d")
+    except (OSError, OverflowError, ValueError):
+        stamp = datetime.now().astimezone().strftime("%Y-%m-%d")
+    base = Path(root) / stamp
+    name = safe_task_directory_name(thread.title)
+    candidate = base / name
+    suffix = 2
+    while str(candidate).casefold() in reserved or candidate.exists():
+        candidate = base / f"{name}ï¼ˆ{suffix}ï¼‰"
+        suffix += 1
+    reserved.add(str(candidate).casefold())
+    return candidate / "outputs"
+
+
 def read_global_state(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
@@ -301,12 +467,39 @@ def read_global_state(path: Path) -> dict[str, Any] | None:
     return value
 
 
-def inspect_indexes(codex_home: Path) -> tuple[dict[str, int], list[ThreadRow], list[str]]:
+def recent_live_conflict_count(data_home: Path | None) -> int:
+    if data_home is None:
+        return 0
+    path = data_home / "events" / "live-state-conflicts.json"
+    try:
+        values = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(values, list):
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    count = 0
+    for value in values:
+        try:
+            timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if timestamp >= cutoff:
+            count += 1
+    return count
+
+
+def inspect_indexes(
+    codex_home: Path,
+    data_home: Path | None = None,
+    workspace_root: Path | None = None,
+) -> tuple[dict[str, int], list[ThreadRow], list[str]]:
     state_db = discover_state_db(codex_home)
     catalog_db = catalog_path(codex_home)
     if not catalog_db.exists():
         raise DoctorError("æ‰¾ä¸åˆ° sqlite/codex-dev.dbã€‚è¯·å…ˆå®Œæ•´å¯åŠ¨ä¸€æ¬¡ Codexã€‚")
-    threads, archived = read_source_threads(state_db)
+    threads, archived_rows, subagents = read_thread_inventory(state_db)
+    archived = [thread.thread_id for thread in archived_rows]
     with closing(connect_ro(catalog_db)) as con:
         validate_catalog_schema(con)
         catalog_rows = {
@@ -323,8 +516,8 @@ def inspect_indexes(codex_home: Path) -> tuple[dict[str, int], list[ThreadRow], 
         row = catalog_rows.get(thread.thread_id)
         if row is None or (
             row["display_title"] != thread.title
-            or float(row["source_created_at"] or 0) != thread.created_at
-            or float(row["source_updated_at"] or 0) != thread.updated_at
+            or not catalog_timestamps_match(row["source_created_at"], thread.created_at)
+            or not catalog_timestamps_match(row["source_updated_at"], thread.updated_at)
             or normalize_cwd(row["cwd"]) != thread.cwd
             or row["source_kind"] != thread.source_kind
             or row["model_provider"] != thread.model_provider
@@ -339,6 +532,8 @@ def inspect_indexes(codex_home: Path) -> tuple[dict[str, int], list[ThreadRow], 
 
     global_state = read_global_state(codex_home / ".codex-global-state.json")
     projectless_missing = 0
+    safe_projectless = 0
+    project_membership_mismatch = 0
     if global_state is not None:
         ids = global_state.get("projectless-thread-ids", [])
         hints = global_state.get("thread-workspace-root-hints", {})
@@ -346,43 +541,71 @@ def inspect_indexes(codex_home: Path) -> tuple[dict[str, int], list[ThreadRow], 
         if not isinstance(ids, list) or not isinstance(hints, dict) or not isinstance(outputs, dict):
             raise UnsupportedSchema("projectless æ˜ å°„æ ¼å¼ä¸å—æ”¯æŒ")
         known_ids = {item for item in ids if isinstance(item, str)}
-        roots = {item for item in hints.values() if isinstance(item, str) and item}
+        project_roots = registered_project_roots(global_state)
         for thread in threads:
-            if not thread.missing_desktop_registration or thread.thread_id in known_ids:
+            is_project = is_registered_project_path(thread.cwd, project_roots)
+            if thread.thread_id in known_ids:
+                hint = hints.get(thread.thread_id)
+                output = outputs.get(thread.thread_id)
+                if is_project or not isinstance(hint, str) or not isinstance(output, str) or not path_is_under(output, hint):
+                    project_membership_mismatch += 1
                 continue
-            root = choose_workspace_root(thread.cwd, roots)
-            if root and looks_like_generated_projectless(thread.cwd, root):
+            if thread.missing_desktop_registration and not is_project:
                 projectless_missing += 1
+                if choose_projectless_root(thread, global_state, workspace_root):
+                    safe_projectless += 1
 
     rollout_missing = sum(
         1 for thread in threads
         if thread.rollout_path and not Path(normalize_cwd(thread.rollout_path)).exists()
+    )
+    archived_remote = sum(
+        1 for thread in archived_rows
+        if thread.missing_desktop_registration
     )
     findings = {
         "materialized_user_threads": len(threads),
         "catalog_missing_or_stale": stale_catalog,
         "session_index_missing_or_stale": stale_index,
         "projectless_mappings_missing": projectless_missing,
+        "safe_projectless_mappings": safe_projectless,
         "archived_catalog_entries": archived_catalog,
         "referenced_rollouts_missing": rollout_missing,
+        "active_unmapped_projectless": projectless_missing,
+        "archived_remote_threads": archived_remote,
+        "subagent_threads": len(subagents),
+        "project_membership_mismatch": project_membership_mismatch,
+        "mobile_source_missing": rollout_missing,
+        "live_state_conflicts": recent_live_conflict_count(data_home),
     }
     return findings, threads, archived
 
 
-def audit(codex_home: Path) -> dict[str, Any]:
-    findings, _, _ = inspect_indexes(codex_home)
+def audit(
+    codex_home: Path,
+    data_home: Path | None = None,
+    workspace_root: Path | None = None,
+) -> dict[str, Any]:
+    findings, _, _ = inspect_indexes(codex_home, data_home, workspace_root)
     repair_count = sum(findings[key] for key in (
         "catalog_missing_or_stale", "session_index_missing_or_stale",
-        "projectless_mappings_missing", "archived_catalog_entries",
+        "safe_projectless_mappings", "archived_catalog_entries",
     ))
+    help_count = (
+        findings["active_unmapped_projectless"] - findings["safe_projectless_mappings"]
+        + findings["archived_remote_threads"]
+        + findings["project_membership_mismatch"]
+        + findings["mobile_source_missing"]
+        + findings["live_state_conflicts"]
+    )
     if repair_count:
         status = "repairable"
         summary = "æ£€æµ‹åˆ°å·²è½åœ°ä¼šè¯çš„æ´¾ç”Ÿç´¢å¼•ä¸ä¸€è‡´ï¼Œå¯ä»¥ä¿®å¤ã€‚"
         next_steps = ["å…³é—­ Codex åè¿è¡Œ repair-index --apply", "é‡æ–°æ‰“å¼€ Codex å¹¶æ ¸å¯¹ä¾§è¾¹æ "]
-    elif findings["referenced_rollouts_missing"]:
+    elif help_count:
         status = "warning"
-        summary = "ç´¢å¼•ä¸€è‡´ï¼Œä½†æœ‰çŠ¶æ€è®°å½•å¼•ç”¨çš„ rollout æ–‡ä»¶ä¸å­˜åœ¨ã€‚"
-        next_steps = ["ä¸è¦ä¼ªé€ ä¼šè¯ï¼›ä¿ç•™è¯Šæ–­æŠ¥å‘Šå¹¶é‡æ–°å‘é€æ‰‹æœºä»»åŠ¡"]
+        summary = "å‘ç°éœ€è¦ç”¨æˆ·ç¡®è®¤æˆ–æ— æ³•ç”±æœ¬æœºå®‰å…¨è‡ªåŠ¨å¤„ç†çš„è®°å½•ã€‚"
+        next_steps = ["ä¸è¦ä¼ªé€ ä¼šè¯ï¼›ç”Ÿæˆè„±æ•åé¦ˆæˆ–ä½¿ç”¨ç§»åŠ¨ç«¯æ•‘æ´å…¥å£"]
     else:
         status = "healthy"
         summary = "æœªå‘ç°å¯ä¿®å¤çš„æœ¬åœ°ä»»åŠ¡ç´¢å¼•ä¸ä¸€è‡´ã€‚"
@@ -399,4 +622,1495 @@ def sqlite_backup(source: Path, destination: Path) -> None:
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
-   ïm:¶‰Ëkºwµç}É­ÍÁ…•}İÉ¥Ñ”ˆ°€‰¹•Ñİ½É­}…•ÍÌˆ¤è€‰İ½É­ÍÁ…•}İÉ¥Ñ•}¹•Ñİ½É­}…•ÍÌˆ°(€€€€€€€õm­•åt¤™½È­•ä¥¸ÁÉ•Í•ÉÙ•‘}­•åÌ¤è(€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–g–—–B;–>G:Ã¦v{n»š‚šÊgºÇ¢ºûö»–>GR–>c–2[ˆ¤(€€€•á•ÁĞá•ÁÑ¥½¸…Ì•áŒè(€€€€€€€ÑÉäè(€€€€€€€€€€€•¹ÑÉ¥•Ì€ô±½…‘}‰…­ÕÁ}•¹ÑÉ¥•Ì¡‰…­ÕÁ}‘¥È°•áÁ•Ñ•‘}‰…­ÕÁ}¥õ‰…­ÕÁ}¥¤(€€€€€€€€€€€…ÁÁ±å}‰…­ÕÁ}•¹ÑÉ¥•Ì¡½‘•á}¡½µ”°‰…­ÕÁ}‘¥È°•¹ÑÉ¥•Ì¤(€€€€€€€•á•ÁĞá•ÁÑ¥½¸…ÌÉ½±±‰…­}•áŒè(€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È (€€€€€€€€€€€€€€€€‹¦7ö»’ş»–’7’â·šZ·’âS¢«–*£–n{šîk–’Ç¢Ò—¾òo¢¾ß–sš¶‹’öÿR£¾òhˆ€¬É•‘…Ñ}Ñ•áĞ¡É½±±‰…­}•áŒ¤(€€€€€€€€€€€€¤™É½´•áŒ(€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹¦7ö»’ş»–’7šr«–º3š"C¾ò3–ŞË¢«–*£š‹–’7–:šZ’îÛ¾òhˆ€¬É•‘…Ñ}Ñ•áĞ¡•áŒ¤¤™É½´•áŒ(€€€™¥¹…±±äè(€€€€€€€Ñ•µÁ½É…Éä¹Õ¹±¥¹¬¡µ¥ÍÍ¥¹}½¬õQÉÕ”¤(€€€É•ÑÕÉ¸É•ÍÕ±Ğ (€€€€€€€€‰™¥àµÕ…Œˆ°€‰¡•…±Ñ¡äˆ°€‹¦7ö»’ş»–’7–º3š"C¢¾ß–º3–£¦–ë–æÛ¦7šZÃš&O–ò ½‘•ãˆ°(€€€€€€€‰…­ÕÁ}¥õ‰…­ÕÁ}¥°(€€€€€€€¡…¹•Ìõ¡…¹•Ì°(€€€€€€€ÁÉ•Í•ÉÙ•õì(€€€€€€€€€€€€‰Í…¹‘‰½á}µ½‘”ˆèÙ•É¥™ä¹•Ğ  ˆˆ°€‰Í…¹‘‰½á}µ½‘”ˆ¤¤°(€€€€€€€€€€€€‰İ½É­ÍÁ…•}İÉ¥Ñ•}¹•Ñİ½É­}…•ÍÌˆèÙ•É¥™ä¹•Ğ  ‰Í…¹‘‰½á}İ½É­ÍÁ…•}İÉ¥Ñ”ˆ°€‰¹•Ñİ½É­}…•ÍÌˆ¤¤°(€€€€€€€ô°(€€€€¤(()‘•˜…Ñ½µ¥}É•ÍÑ½É”¡Í½ÕÉ”èA…Ñ °Ñ…É•ĞèA…Ñ ¤€´ø9½¹”è(€€€Ñ…É•Ğ¹Á…É•¹Ğ¹µ­‘¥È¡Á…É•¹ÑÌõQÉÕ”°•á¥ÍÑ}½¬õQÉÕ”¤(€€€Ñ•µÁ½É…Éä€ôÑ…É•Ğ¹İ¥Ñ¡}¹…µ”¡Ñ…É•Ğ¹¹…µ”€¬˜ˆ¹‘½Ñ½ÈµÉ•ÍÑ½É”µí½Ì¹•ÑÁ¥ ¥ô¹ÑµÀˆ¤(€€€ÑÉäè(€€€€€€€Í¡ÕÑ¥°¹½ÁäÈ¡Í½ÕÉ”°Ñ•µÁ½É…Éä¤(€€€€€€€½Ì¹É•Á±…”¡Ñ•µÁ½É…Éä°Ñ…É•Ğ¤(€€€™¥¹…±±äè(€€€€€€€Ñ•µÁ½É…Éä¹Õ¹±¥¹¬¡µ¥ÍÍ¥¹}½¬õQÉÕ”¤(()‘•˜…Ñ½µ¥}ÍÅ±¥Ñ•}É•ÍÑ½É”¡Í½ÕÉ”èA…Ñ °Ñ…É•ĞèA…Ñ ¤€´ø9½¹”è(€€€Ñ…É•Ğ¹Á…É•¹Ğ¹µ­‘¥È¡Á…É•¹ÑÌõQÉÕ”°•á¥ÍÑ}½¬õQÉÕ”¤(€€€Ñ•µÁ½É…Éä€ôÑ…É•Ğ¹İ¥Ñ¡}¹…µ”¡Ñ…É•Ğ¹¹…µ”€¬˜ˆ¹‘½Ñ½ÈµÉ•ÍÑ½É”µí½Ì¹•ÑÁ¥ ¥ô¹ÑµÀˆ¤(€€€ÑÉäè(€€€€€€€Ñ•µÁ½É…Éä¹Õ¹±¥¹¬¡µ¥ÍÍ¥¹}½¬õQÉÕ”¤(€€€€€€€ÍÅ±¥Ñ•}‰…­ÕÀ¡Í½ÕÉ”°Ñ•µÁ½É…Éä¤(€€€€€€€½Ì¹É•Á±…”¡Ñ•µÁ½É…Éä°Ñ…É•Ğ¤(€€€™¥¹…±±äè(€€€€€€€Ñ•µÁ½É…Éä¹Õ¹±¥¹¬¡µ¥ÍÍ¥¹}½¬õQÉÕ”¤(()‘•˜±½…‘}‰…­ÕÁ}•¹ÑÉ¥•Ì (€€€‰…­ÕÁ}‘¥ÈèA…Ñ °(€€€€¨°(€€€•áÁ•Ñ•‘}‰…­ÕÁ}¥èÍÑÈğ9½¹”€ô9½¹”°(¤€´ø±¥ÍÑm‘¥ÑmÍÑÈ°¹åutè(€€€µ…¹¥™•ÍÑ}Á…Ñ €ô‰…­ÕÁ}‘¥È€¼€‰µ…¹¥™•ÍĞ¹©Í½¸ˆ(€€€ÑÉäè(€€€€€€€µ…¹¥™•ÍĞ€ô©Í½¸¹±½…‘Ì¡µ…¹¥™•ÍÑ}Á…Ñ ¹É•…‘}Ñ•áĞ¡•¹½‘¥¹œô‰ÕÑ˜´àˆ¤¤(€€€•á•ÁĞ€¡=MÉÉ½È°©Í½¸¹)M=9•½‘•ÉÉ½È¤…Ì•áŒè(€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È¡˜‹–’’î÷šâ–6Wš^ƒšÎW¢¾ï–>[¾òií•áôˆ¤™É½´•áŒ(€€€Í¡•µ…}Ù•ÉÍ¥½¸€ôµ…¹¥™•ÍĞ¹•Ğ ‰Í¡•µ…}Ù•ÉÍ¥½¸ˆ¤(€€€¥˜Í¡•µ…}Ù•ÉÍ¥½¸¹½Ğ¥¸ìÄ°€Éôè(€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷šâ–6W&#šr³’â7–>_šR¿š2ˆ¤(€€€¥˜•áÁ•Ñ•‘}‰…­ÕÁ}¥¥Ì¹½Ğ9½¹”…¹µ…¹¥™•ÍĞ¹•Ğ ‰‰…­ÕÁ}¥ˆ¤€„ô•áÁ•Ñ•‘}‰…­ÕÁ}¥è(€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷ò[–>ß’â;šâ–6W’â7’â¢Óˆ¤(€€€•¹ÑÉ¥•Ì€ôµ…¹¥™•ÍĞ¹•Ğ ‰™¥±•Ìˆ¤(€€€¥˜¹½Ğ¥Í¥¹ÍÑ…¹”¡•¹ÑÉ¥•Ì°±¥ÍĞ¤½È¹½Ğ•¹ÑÉ¥•Ìè(€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷šâ–6W’â·šÊ‡šr'–>¿š‹–’7šZ’îÛˆ¤(€€€¹½Éµ…±¥é•è±¥ÍÑm‘¥ÑmÍÑÈ°¹åut€ômt(€€€Í••¸èÍ•ÑmÍÑÉt€ôÍ•Ğ ¤(€€€™½È•¹ÑÉä¥¸•¹ÑÉ¥•Ìè(€€€€€€€¥˜¹½Ğ¥Í¥¹ÍÑ…¹”¡•¹ÑÉä°‘¥Ğ¤½È•¹ÑÉä¹•Ğ ‰­•äˆ¤¹½Ğ¥¸	-UA}%1}95Lè(€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷šâ–6W–2–B¯šr«~—šZ’îÛÆï–z/ˆ¤(€€€€€€€­•ä€ô•¹ÑÉål‰­•ä‰t(€€€€€€€¥˜­•ä¥¸Í••¸è(€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷šâ–6W–2–B¯¦7–’7šZ’îÛÆï–z/ˆ¤(€€€€€€€Í••¸¹…‘¡­•ä¤(€€€€€€€¥˜•¹ÑÉä¹•Ğ ‰ÍÑ½É•ˆ¤€„ô	-UA}%1}95Mm­•åtè(€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷šZ’îÛ–B7’â;šâ–6W’â7’â¢Óˆ¤(€€€€€€€ÁÉ•Í•¹Ğ€ô‰½½°¡•¹ÑÉä¹•Ğ ‰ÁÉ•Í•¹Ğˆ°QÉÕ”¤¤(€€€€€€€Í½ÕÉ”€ô‰…­ÕÁ}‘¥È€¼	-UA}%1}95Mm­•åt(€€€€€€€¥˜¹½ĞÁÉ•Í•¹Ğè(€€€€€€€€€€€¥˜Í½ÕÉ”¹•á¥ÍÑÌ ¤è(€€€€€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷šâ–6W’â;òë–’ÇšZ’îÛ*Ûš’â7’â¢Óˆ¤(€€€€€€€•±¥˜¹½ĞÍ½ÕÉ”¹¥Í}™¥±” ¤è(€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È¡˜‹–’’î÷šZ’îÛòë–’Ç¾òií	-UA}%1}95Mm­•åuôˆ¤(€€€€€€€•±¥˜Í¡•µ…}Ù•ÉÍ¥½¸€ôô€Èè(€€€€€€€€€€€•áÁ•Ñ•‘}Í¥é”€ô•¹ÑÉä¹•Ğ ‰Í¥é”ˆ¤(€€€€€€€€€€€•áÁ•Ñ•‘}¡…Í €ô•¹ÑÉä¹•Ğ ‰Í¡„ÈÔØˆ¤(€€€€€€€€€€€¥˜¹½Ğ¥Í¥¹ÍÑ…¹”¡•áÁ•Ñ•‘}Í¥é”°¥¹Ğ¤½È•áÁ•Ñ•‘}Í¥é”€ğ€Àè(€€€€€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷šZ’îÛ–’Ÿ–Â?¢ºÃ–öWš^ƒšV#ˆ¤(€€€€€€€€€€€¥˜¹½Ğ¥Í¥¹ÍÑ…¹”¡•áÁ•Ñ•‘}¡…Í °ÍÑÈ¤½È¹½ĞÉ”¹™Õ±±µ…Ñ ¡È‰lÀ´å„µ™uìØÑôˆ°•áÁ•Ñ•‘}¡…Í ¤è(€€€€€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷šZ’îÛ–N#–â3¢ºÃ–öWš^ƒšV#ˆ¤(€€€€€€€€€€€¥˜Í½ÕÉ”¹ÍÑ…Ğ ¤¹ÍÑ}Í¥é”€„ô•áÁ•Ñ•‘}Í¥é”½È™¥±•}Í¡„ÈÔØ¡Í½ÕÉ”¤€„ô•áÁ•Ñ•‘}¡…Í è(€€€€€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È¡˜‹–’’î÷–º3šVÓšŸš‚‡¦ª3–’Ç¢Ò—¾òií	-UA}%1}95Mm­•åuôˆ¤(€€€€€€€¹½Éµ…±¥é•¹…ÁÁ•¹¡ì‰­•äˆè­•ä°€‰ÁÉ•Í•¹ĞˆèÁÉ•Í•¹Ñô¤(€€€É•ÑÕÉ¸¹½Éµ…±¥é•(()‘•˜…ÁÁ±å}‰…­ÕÁ}•¹ÑÉ¥•Ì (€€€½‘•á}¡½µ”èA…Ñ °(€€€‰…­ÕÁ}‘¥ÈèA…Ñ °(€€€•¹ÑÉ¥•Ìè±¥ÍÑm‘¥ÑmÍÑÈ°¹åut°(¤€´ø±¥ÍÑmÍÑÉtè(€€€Ñ…É•ÑÌ€ôÑ…É•Ñ}™¥±•Ì¡½‘•á}¡½µ”¤(€€€É•ÍÑ½É•è±¥ÍÑmÍÑÉt€ômt(€€€™½È•¹ÑÉä¥¸•¹ÑÉ¥•Ìè(€€€€€€€­•ä€ô•¹ÑÉål‰­•ä‰t(€€€€€€€Ñ…É•Ğ€ôÑ…É•ÑÍm­•åt(€€€€€€€¥˜¹½Ğ•¹ÑÉål‰ÁÉ•Í•¹Ğ‰tè(€€€€€€€€€€€Ñ…É•Ğ¹Õ¹±¥¹¬¡µ¥ÍÍ¥¹}½¬õQÉÕ”¤(€€€€€€€•±Í”è(€€€€€€€€€€€Í½ÕÉ”€ô‰…­ÕÁ}‘¥È€¼	-UA}%1}95Mm­•åt(€€€€€€€€€€€¥˜­•ä€ôô€‰…Ñ…±½œˆè(€€€€€€€€€€€€€€€…Ñ½µ¥}ÍÅ±¥Ñ•}É•ÍÑ½É”¡Í½ÕÉ”°Ñ…É•Ğ¤(€€€€€€€€€€€•±Í”è(€€€€€€€€€€€€€€€…Ñ½µ¥}É•ÍÑ½É”¡Í½ÕÉ”°Ñ…É•Ğ¤(€€€€€€€É•ÍÑ½É•¹…ÁÁ•¹¡­•ä¤(€€€É•ÑÕÉ¸É•ÍÑ½É•(()‘•˜É•ÍÑ½É•}‰…­ÕÀ¡½‘•á}¡½µ”èA…Ñ °‘…Ñ…}¡½µ”èA…Ñ °‰…­ÕÁ}¥èÍÑÈ¤€´ø‘¥ÑmÍÑÈ°¹åtè(€€€¥˜¹½ĞÉ”¹™Õ±±µ…Ñ ¡È‰mµi„µèÀ´ä¹|µt¬ˆ°‰…­ÕÁ}¥¤è(€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–’’î÷ò[–>ßš‚ó–ò?š^ƒšV#ˆ¤(€€€‰…­ÕÁÍ}É½½Ğ€ô€¡‘…Ñ…}¡½µ”€¼€‰‰…­ÕÁÌˆ¤¹É•Í½±Ù” ¤(€€€‰…­ÕÁ}‘¥È€ô€¡‰…­ÕÁÍ}É½½Ğ€¼‰…­ÕÁ}¥¤¹É•Í½±Ù” ¤(€€€¥˜‰…­ÕÁ}‘¥È¹Á…É•¹Ğ€„ô‰…­ÕÁÍ}É½½Ğ½È¹½Ğ‰…­ÕÁ}‘¥È¹¥Í}‘¥È ¤è(€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹š&û’â7–"Ãš2–ºk–’’î÷ò[–>ßˆ¤(€€€•¹ÑÉ¥•Ì€ô±½…‘}‰…­ÕÁ}•¹ÑÉ¥•Ì¡‰…­ÕÁ}‘¥È°•áÁ•Ñ•‘}‰…­ÕÁ}¥õ‰…­ÕÁ}¥¤(€€€­•åÌ€ôm•¹ÑÉål‰­•ä‰t™½È•¹ÑÉä¥¸•¹ÑÉ¥•Ít(€€€ÁÉ•}É•ÍÑ½É•}¥€ôÉ•…Ñ•}‰…­ÕÀ¡‘…Ñ…}¡½µ”°½‘•á}¡½µ”°­•åÌ°€‰ÁÉ”µÉ•ÍÑ½É”ˆ¤(€€€ÁÉ•}É•ÍÑ½É•}‘¥È€ô‘…Ñ…}¡½µ”€¼€‰‰…­ÕÁÌˆ€¼ÁÉ•}É•ÍÑ½É•}¥(€€€ÑÉäè(€€€€€€€É•ÍÑ½É•€ô…ÁÁ±å}‰…­ÕÁ}•¹ÑÉ¥•Ì¡½‘•á}¡½µ”°‰…­ÕÁ}‘¥È°•¹ÑÉ¥•Ì¤(€€€•á•ÁĞá•ÁÑ¥½¸…Ì•áŒè(€€€€€€€ÑÉäè(€€€€€€€€€€€É½±±‰…­}•¹ÑÉ¥•Ì€ô±½…‘}‰…­ÕÁ}•¹ÑÉ¥•Ì (€€€€€€€€€€€€€€€ÁÉ•}É•ÍÑ½É•}‘¥È°•áÁ•Ñ•‘}‰…­ÕÁ}¥õÁÉ•}É•ÍÑ½É•}¥(€€€€€€€€€€€€¤(€€€€€€€€€€€…ÁÁ±å}‰…­ÕÁ}•¹ÑÉ¥•Ì¡½‘•á}¡½µ”°ÁÉ•}É•ÍÑ½É•}‘¥È°É½±±‰…­}•¹ÑÉ¥•Ì¤(€€€€€€€•á•ÁĞá•ÁÑ¥½¸…ÌÉ½±±‰…­}•áŒè(€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È (€€€€€€€€€€€€€€€€‹š‹–’7’â·šZ·’âSš‹–’7–&7*Ûš–n{šîk–’Ç¢Ò—¾òo¢¾ß–sš¶‹’öÿR£¾òhˆ€¬É•‘…Ñ}Ñ•áĞ¡É½±±‰…­}•áŒ¤(€€€€€€€€€€€€¤™É½´•áŒ(€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹š‹–’7šr«–º3š"C¾ò3–ŞË–n{–"Ãš‹–’7–&7*Ûš¾òhˆ€¬É•‘…Ñ}Ñ•áĞ¡•áŒ¤¤™É½´•áŒ(€€€É•ÑÕÉ¸É•ÍÕ±Ğ (€€€€€€€€‰É•ÍÑ½É”ˆ°€‰¡•…±Ñ¡äˆ°€‹–’’î÷š‹–’7–º3š"C¢¾ß–º3–£¦7–B¼½‘•ãˆ°(€€€€€€€É•ÍÑ½É•‘}‰…­ÕÁ}¥õ‰…­ÕÁ}¥°ÁÉ•}É•ÍÑ½É•}‰…­ÕÁ}¥õÁÉ•}É•ÍÑ½É•}¥°É•ÍÑ½É•õÉ•ÍÑ½É•°(€€€€¤(()½¹Ñ•áÑµ…¹…•È)‘•˜ÁÉ½•ÍÍ}±½¬¡±½­}Á…Ñ èA…Ñ °İ…¥Ğè‰½½°€ô…±Í”¤€´ø%Ñ•É…Ñ½Ém9½¹•tè(€€€±½­}Á…Ñ ¹Á…É•¹Ğ¹µ­‘¥È¡Á…É•¹ÑÌõQÉÕ”°•á¥ÍÑ}½¬õQÉÕ”¤(€€€¡…¹‘±”€ô±½­}Á…Ñ ¹½Á•¸ ‰„­ˆˆ¤(€€€¥˜¡…¹‘±”¹Í••¬ À°½Ì¹M-}9¤€ôô€Àè(€€€€€€€¡…¹‘±”¹İÉ¥Ñ”¡ˆˆÀˆ¤(€€€€€€€¡…¹‘±”¹™±ÕÍ  ¤(€€€¡…¹‘±”¹Í••¬ À¤(€€€¥˜½Ì¹¹…µ”€ôô€‰¹Ğˆè(€€€€€€€µ½‘”€ôµÍÙÉĞ¹1-}1=,¥˜İ…¥Ğ•±Í”µÍÙÉĞ¹1-}9	1,(€€€€€€€ÑÉäè(€€€€€€€€€€€µÍÙÉĞ¹±½­¥¹œ¡¡…¹‘±”¹™¥±•¹¼ ¤°µ½‘”°€Ä¤(€€€€€€€•á•ÁĞ=MÉÉ½È…Ì•áŒè(€€€€€€€€€€€¡…¹‘±”¹±½Í” ¤(€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‹–>›’â’â¨½‘•àQ¡É•…½Ñ½Èƒ–º{’ú/š¶–r£¢şC¢†3ˆ¤™É½´•áŒ(€€€ÑÉäè(€€€€€€€å¥•±(€€€™¥¹…±±äè(€€€€€€€¥˜½Ì¹¹…µ”€ôô€‰¹Ğˆè(€€€€€€€€€€€¡…¹‘±”¹Í••¬ À¤(€€€€€€€€€€€ÑÉäè(€€€€€€€€€€€€€€€µÍÙÉĞ¹±½­¥¹œ¡¡…¹‘±”¹™¥±•¹¼ ¤°µÍÙÉĞ¹1-}U91,°€Ä¤(€€€€€€€€€€€•á•ÁĞ=MÉÉ½Èè(€€€€€€€€€€€€€€€Á…ÍÌ(€€€€€€€¡…¹‘±”¹±½Í” ¤(()‘•˜…ÁÁ•¹‘}İ…Ñ¡}±½œ¡±½}Á…Ñ èA…Ñ °±¥¹”èÍÑÈ°µ…á}‰åÑ•Ìè¥¹Ğ€ô€È€¨€ÄÀÈĞ€¨€ÄÀÈĞ¤€´ø9½¹”è(€€€¥˜±½}Á…Ñ ¹•á¥ÍÑÌ ¤…¹±½}Á…Ñ ¹ÍÑ…Ğ ¤¹ÍÑ}Í¥é”€øôµ…á}‰åÑ•Ìè(€€€€€€€É½Ñ…Ñ•€ô±½}Á…Ñ ¹İ¥Ñ¡}ÍÕ™™¥à¡±½}Á…Ñ ¹ÍÕ™™¥à€¬€ˆ¸Äˆ¤(€€€€€€€É½Ñ…Ñ•¹Õ¹±¥¹¬¡µ¥ÍÍ¥¹}½¬õQÉÕ”¤(€€€€€€€½Ì¹É•Á±…”¡±½}Á…Ñ °É½Ñ…Ñ•¤(€€€İ¥Ñ ±½}Á…Ñ ¹½Á•¸ ‰„ˆ°•¹½‘¥¹œô‰ÕÑ˜´àˆ°¹•İ±¥¹”ô‰q¸ˆ¤…Ì±½œè(€€€€€€€±½œ¹İÉ¥Ñ”¡±¥¹”¹ÉÍÑÉ¥À ‰qÉq¸ˆ¤€¬€‰q¸ˆ¤(()‘•˜İ…Ñ ¡½‘•á}¡½µ”èA…Ñ °‘…Ñ…}¡½µ”èA…Ñ °¥¹Ñ•ÉÙ…°è™±½…Ğ¤€´ø9½¹”è(€€€±½}‘¥È€ô‘…Ñ…}¡½µ”€¼€‰±½Ìˆ(€€€±½}‘¥È¹µ­‘¥È¡Á…É•¹ÑÌõQÉÕ”°•á¥ÍÑ}½¬õQÉÕ”¤(€€€±½}Á…Ñ €ô±½}‘¥È€¼€‰İ…Ñ ¹±½œˆ(€€€İ¥Ñ ÁÉ½•ÍÍ}±½¬¡‘…Ñ…}¡½µ”€¼€‰±½­Ìˆ€¼€‰İ…Ñ ¹±½¬ˆ¤è(€€€€€€€…ÁÁ•¹‘}İ…Ñ¡}±½œ¡±½}Á…Ñ °˜‰íÕÑ}¹½Ü ¥ôİ…Ñ¡•ÈÍÑ…ÉÑ•¥¹Ñ•ÉÙ…°õí¥¹Ñ•ÉÙ…±ôˆ¤(€€€€€€€İ¡¥±”QÉÕ”è(€€€€€€€€€€€ÑÉäè(€€€€€€€€€€€€€€€É•Á½ÉĞ€ô…Õ‘¥Ğ¡½‘•á}¡½µ”¤(€€€€€€€€€€€€€€€¥˜É•Á½ÉÑl‰ÍÑ…ÑÕÌ‰t€ôô€‰É•Á…¥É…‰±”ˆè(€€€€€€€€€€€€€€€€€€€É•Á…¥É•€ôÉ•Á…¥É}¥¹‘•á•Ì¡½‘•á}¡½µ”°‘…Ñ…}¡½µ”¤(€€€€€€€€€€€€€€€€€€€…ÁÁ•¹‘}İ…Ñ¡}±½œ (€€€€€€€€€€€€€€€€€€€€€€€±½}Á…Ñ °˜‰íÕÑ}¹½Ü ¥ôí©Í½¸¹‘ÕµÁÌ¡É•Á…¥É•°•¹ÍÕÉ•}…Í¥¤õ…±Í”¥ôˆ(€€€€€€€€€€€€€€€€€€€€¤(€€€€€€€€€€€•á•ÁĞá•ÁÑ¥½¸…Ì•áŒè€€Œİ…Ñ¡•ÈµÕÍĞÉ•µ…¥¸½‰Í•ÉÙ…‰±”¥¹ÍÑ•…½˜Í¥±•¹Ñ±ä‘å¥¹œ(€€€€€€€€€€€€€€€…ÁÁ•¹‘}İ…Ñ¡}±½œ (€€€€€€€€€€€€€€€€€€€±½}Á…Ñ °(€€€€€€€€€€€€€€€€€€€˜‰íÕÑ}¹½Ü ¥ô™…¥±•íÑåÁ”¡•áŒ¤¹}}¹…µ•}}ôèíÉ•‘…Ñ}Ñ•áĞ¡•áŒ¥ôˆ°(€€€€€€€€€€€€€€€€¤(€€€€€€€€€€€Ñ¥µ”¹Í±••À¡¥¹Ñ•ÉÙ…°¤(()‘•˜…‘‘}½µµ½¹}Á…Ñ¡Ì¡Á…ÉÍ•Èè…ÉÁ…ÉÍ”¹ÉÕµ•¹ÑA…ÉÍ•È¤€´ø9½¹”è(€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ½‘•àµ¡½µ”ˆ°ÑåÁ”õA…Ñ °‘•™…Õ±Ğõ‘•™…Õ±Ñ}½‘•á}¡½µ” ¤°¡•±Àô‰½‘•à‘…Ñ„‘¥É•Ñ½Éäˆ¤(€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ‘…Ñ„µ¡½µ”ˆ°ÑåÁ”õA…Ñ °‘•™…Õ±Ğõ‘•™…Õ±Ñ}‘…Ñ…}¡½µ” ¤°¡•±Àô‰½Ñ½È‰…­ÕÁÌ½±½Ì‘¥É•Ñ½Éäˆ¤(€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ©Í½¸ˆ°…Ñ¥½¸ô‰ÍÑ½É•}ÑÉÕ”ˆ°¡•±Àô‰AÉ¥¹Ğµ…¡¥¹”µÉ•…‘…‰±”)M=8ˆ¤(€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ½ÕÑÁÕĞˆ°ÑåÁ”õA…Ñ °¡•±Àô‰±Í¼İÉ¥Ñ”„É•‘…Ñ•)M=8É•Á½ÉĞˆ¤(()‘•˜‰Õ¥±‘}Á…ÉÍ•È ¤€´ø…ÉÁ…ÉÍ”¹ÉÕµ•¹ÑA…ÉÍ•Èè(€€€Á…ÉÍ•È€ô…ÉÁ…ÉÍ”¹ÉÕµ•¹ÑA…ÉÍ•È¡ÁÉ½œô‰½‘•àµÑ¡É•…µ‘½Ñ½Èˆ°‘•ÍÉ¥ÁÑ¥½¸õ}}‘½}|¤(€€€Á…ÉÍ•È¹…‘‘}…ÉÕµ•¹Ğ ˆ´µÙ•ÉÍ¥½¸ˆ°…Ñ¥½¸ô‰Ù•ÉÍ¥½¸ˆ°Ù•ÉÍ¥½¸õ˜ˆ”¡ÁÉ½œ¥ÌíYIM%=9ôˆ¤(€€€½µµ…¹‘Ì€ôÁ…ÉÍ•È¹…‘‘}ÍÕ‰Á…ÉÍ•ÉÌ¡‘•ÍĞô‰½µµ…¹ˆ°É•ÅÕ¥É•õQÉÕ”¤((€€€…Õ‘¥Ñ}Á…ÉÍ•È€ô½µµ…¹‘Ì¹…‘‘}Á…ÉÍ•È ‰…Õ‘¥Ğˆ°¡•±Àô‰I•…µ½¹±äÑ…Í¬µ¥¹‘•à…Õ‘¥Ğˆ¤(€€€…‘‘}½µµ½¹}Á…Ñ¡Ì¡…Õ‘¥Ñ}Á…ÉÍ•È¤((€€€É•Á…¥È€ô½µµ…¹‘Ì¹…‘‘}Á…ÉÍ•È ‰É•Á…¥Èµ¥¹‘•àˆ°¡•±Àô‰I•Á…¥È‘•É¥Ù•Ñ…Í¬¥¹‘•á•Ìˆ¤(€€€…‘‘}½µµ½¹}Á…Ñ¡Ì¡É•Á…¥È¤(€€€É•Á…¥È¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ…ÁÁ±äˆ°…Ñ¥½¸ô‰ÍÑ½É•}ÑÉÕ”ˆ°¡•±Àô‰I•ÅÕ¥É•Ñ¼µ½‘¥™ä½‘•à™¥±•Ìˆ¤((€€€‘¥…¹½Í”€ô½µµ…¹‘Ì¹…‘‘}Á…ÉÍ•È ‰‘¥…¹½Í”µÕ…Œˆ°¡•±Àô‰I•…µ½¹±äÉ•Á•…Ñ•µU‘¥…¹½Í¥Ìˆ¤(€€€…‘‘}½µµ½¹}Á…Ñ¡Ì¡‘¥…¹½Í”¤((€€€™¥à€ô½µµ…¹‘Ì¹…‘‘}Á…ÉÍ•È ‰™¥àµÕ…Œˆ°¡•±Àô‰ÁÁ±ä„¹…ÉÉ½İ±äÍ½Á•U½¹™¥ÕÉ…Ñ¥½¸™¥àˆ¤(€€€…‘‘}½µµ½¹}Á…Ñ¡Ì¡™¥à¤(€€€™¥à¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ…ÁÁ±äˆ°…Ñ¥½¸ô‰ÍÑ½É•}ÑÉÕ”ˆ°¡•±Àô‰I•ÅÕ¥É•Ñ¼µ½‘¥™ä½¹™¥œ¹Ñ½µ°ˆ¤(€€€™¥à¹…‘‘}…ÉÕµ•¹Ğ ˆ´µÍ•ĞµÕ¹•±•Ù…Ñ•ˆ°…Ñ¥½¸ô‰ÍÑ½É•}ÑÉÕ”ˆ°¡•±Àô‰‘Ù…¹•èÕÍ”Õ¹•±•Ù…Ñ•]¥¹‘½İÌÍ…¹‘‰½àˆ¤(€€€™¥à¹…‘‘}…ÉÕµ•¹Ğ (€€€€€€€€ˆ´µ…•ÁĞµİ•…­•Èµ¥Í½±…Ñ¥½¸ˆ°…Ñ¥½¸ô‰ÍÑ½É•}ÑÉÕ”ˆ°(€€€€€€€¡•±Àô‰I•ÅÕ¥É•…­¹½İ±•‘µ•¹Ğİ¡•¸€´µÍ•ĞµÕ¹•±•Ù…Ñ•¥ÌÕÍ•ˆ°(€€€€¤((€€€É•ÍÑ½É”€ô½µµ…¹‘Ì¹…‘‘}Á…ÉÍ•È ‰É•ÍÑ½É”ˆ°¡•±Àô‰I•ÍÑ½É”…¸…ÕÑ½µ…Ñ¥Œ‰…­ÕÀˆ¤(€€€…‘‘}½µµ½¹}Á…Ñ¡Ì¡É•ÍÑ½É”¤(€€€É•ÍÑ½É”¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ‰…­ÕÀˆ°É•ÅÕ¥É•õQÉÕ”°¡•±Àô‰	…­ÕÀ%Í¡½İ¸‰ä„É•Á…¥È½µµ…¹ˆ¤(€€€É•ÍÑ½É”¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ…ÁÁ±äˆ°…Ñ¥½¸ô‰ÍÑ½É•}ÑÉÕ”ˆ°¡•±Àô‰I•ÅÕ¥É•Ñ¼½Ù•ÉİÉ¥Ñ”ÕÉÉ•¹Ğ™¥±•Ìˆ¤((€€€İ…Ñ¡•È€ô½µµ…¹‘Ì¹…‘‘}Á…ÉÍ•È ‰İ…Ñ ˆ°¡•±Àô‰½¹Ñ¥¹Õ½ÕÍ±ä…Õ‘¥Ğ…¹É•Á…¥È¥¹‘•á•Ìˆ¤(€€€…‘‘}½µµ½¹}Á…Ñ¡Ì¡İ…Ñ¡•È¤(€€€İ…Ñ¡•È¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ…ÁÁ±äˆ°…Ñ¥½¸ô‰ÍÑ½É•}ÑÉÕ”ˆ°¡•±Àô‰I•ÅÕ¥É•™½È…ÕÑ½µ…Ñ¥ŒÉ•Á…¥ÉÌˆ¤(€€€İ…Ñ¡•È¹…‘‘}…ÉÕµ•¹Ğ ˆ´µ¥¹Ñ•ÉÙ…°ˆ°ÑåÁ”õ™±½…Ğ°‘•™…Õ±ĞôÄÔ¸À°¡•±Àô‰M•½¹‘Ì‰•Ñİ••¸¡•­Ì€¡µ¥¹¥µÕ´€Ô¤ˆ¤(€€€É•ÑÕÉ¸Á…ÉÍ•È(()‘•˜İÉ¥Ñ•}É•Á½ÉĞ¡Á…Ñ èA…Ñ °Á…å±½…è‘¥ÑmÍÑÈ°¹åt¤€´ø9½¹”è(€€€Á…Ñ ¹Á…É•¹Ğ¹µ­‘¥È¡Á…É•¹ÑÌõQÉÕ”°•á¥ÍÑ}½¬õQÉÕ”¤(€€€Á…Ñ ¹İÉ¥Ñ•}Ñ•áĞ¡©Í½¸¹‘ÕµÁÌ¡Á…å±½…°•¹ÍÕÉ•}…Í¥¤õ…±Í”°¥¹‘•¹ĞôÈ¤€¬€‰q¸ˆ°•¹½‘¥¹œô‰ÕÑ˜´àˆ¤(()‘•˜•µ¥Ğ¡Á…å±½…è‘¥ÑmÍÑÈ°¹åt°€¨°©Í½¹}½ÕÑÁÕĞè‰½½°°½ÕÑÁÕĞèA…Ñ ğ9½¹”¤€´ø9½¹”è(€€€¥˜½ÕÑÁÕĞè(€€€€€€€İÉ¥Ñ•}É•Á½ÉĞ¡½ÕÑÁÕĞ°Á…å±½…¤(€€€¥˜©Í½¹}½ÕÑÁÕĞè(€€€€€€€ÁÉ¥¹Ğ¡©Í½¸¹‘ÕµÁÌ¡Á…å±½…°•¹ÍÕÉ•}…Í¥¤õ…±Í”¤¤(€€€€€€€É•ÑÕÉ¸(€€€ÁÉ¥¹Ğ¡˜‰míÁ…å±½…‘lÍÑ…ÑÕÌuõtíÁ…å±½…‘lÍÕµµ…Éäuôˆ¤(€€€™¥¹‘¥¹Ì€ôÁ…å±½…¹•Ğ ‰™¥¹‘¥¹Ìˆ¤(€€€¥˜¥Í¥¹ÍÑ…¹”¡™¥¹‘¥¹Ì°‘¥Ğ¤è(€€€€€€€™½È­•ä°Ù…±Õ”¥¸™¥¹‘¥¹Ì¹¥Ñ•µÌ ¤è(€€€€€€€€€€€ÁÉ¥¹Ğ¡˜ˆ€í­•åôèíÙ…±Õ•ôˆ¤(€€€¡…¹•Ì€ôÁ…å±½…¹•Ğ ‰¡…¹•Ìˆ¤(€€€¥˜¥Í¥¹ÍÑ…¹”¡¡…¹•Ì°‘¥Ğ¤è(€€€€€€€™½È­•ä°Ù…±Õ”¥¸¡…¹•Ì¹¥Ñ•µÌ ¤è(€€€€€€€€€€€ÁÉ¥¹Ğ¡˜ˆ€í­•åôèíÙ…±Õ•ôˆ¤(€€€•±¥˜¥Í¥¹ÍÑ…¹”¡¡…¹•Ì°±¥ÍĞ¤è(€€€€€€€™½ÈÙ…±Õ”¥¸¡…¹•Ìè(€€€€€€€€€€€ÁÉ¥¹Ğ¡˜ˆ€¡…¹•èíÙ…±Õ•ôˆ¤(€€€¥˜Á…å±½…¹•Ğ ‰‰…­ÕÁ}¥ˆ¤è(€€€€€€€ÁÉ¥¹Ğ¡˜ˆ€‰…­ÕÁ}¥èíÁ…å±½…‘l‰…­ÕÁ}¥uôˆ¤(€€€¥˜Á…å±½…¹•Ğ ‰ÁÉ•}É•ÍÑ½É•}‰…­ÕÁ}¥ˆ¤è(€€€€€€€ÁÉ¥¹Ğ¡˜ˆ€ÁÉ•}É•ÍÑ½É•}‰…­ÕÁ}¥èíÁ…å±½…‘lÁÉ•}É•ÍÑ½É•}‰…­ÕÁ}¥uôˆ¤(€€€¥˜½ÕÑÁÕĞè(€€€€€€€ÁÉ¥¹Ğ¡˜ˆ€É•Á½ÉÑ}İÉ¥ÑÑ•¸èí½ÕÑÁÕÑôˆ¤(()‘•˜µ…¥¸¡…ÉØè±¥ÍÑmÍÑÉtğ9½¹”€ô9½¹”¤€´ø¥¹Ğè(€€€Á…ÉÍ•È€ô‰Õ¥±‘}Á…ÉÍ•È ¤(€€€…ÉÌ€ôÁ…ÉÍ•È¹Á…ÉÍ•}…ÉÌ¡…ÉØ¤(€€€©Í½¹}½ÕÑÁÕĞ€ô‰½½°¡•Ñ…ÑÑÈ¡…ÉÌ°€‰©Í½¸ˆ°…±Í”¤¤(€€€½ÕÑÁÕĞ€ô•Ñ…ÑÑÈ¡…ÉÌ°€‰½ÕÑÁÕĞˆ°9½¹”¤(€€€ÑÉäè(€€€€€€€½‘•á}¡½µ”€ô…ÉÌ¹½‘•á}¡½µ”¹•áÁ…¹‘ÕÍ•È ¤¹É•Í½±Ù” ¤(€€€€€€€‘…Ñ…}¡½µ”€ô…ÉÌ¹‘…Ñ…}¡½µ”¹•áÁ…¹‘ÕÍ•È ¤¹É•Í½±Ù” ¤(€€€€€€€¥˜…ÉÌ¹½µµ…¹€ôô€‰…Õ‘¥Ğˆè(€€€€€€€€€€€Á…å±½…€ô…Õ‘¥Ğ¡½‘•á}¡½µ”¤(€€€€€€€•±¥˜…ÉÌ¹½µµ…¹€ôô€‰É•Á…¥Èµ¥¹‘•àˆè(€€€€€€€€€€€¥˜¹½Ğ…ÉÌ¹…ÁÁ±äè(€€€€€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‰É•Á…¥Èµ¥¹‘•àƒšb¿’ş»šRç–F÷’î“¾òo¢¾ß–#¢şC¢†0…Õ‘¥Ó¾ò3–7šb;†»šŞï–*€€´µ…ÁÁ±çˆ¤(€€€€€€€€€€€İ¥Ñ ÁÉ½•ÍÍ}±½¬¡‘…Ñ…}¡½µ”€¼€‰±½­Ìˆ€¼€‰É•Á…¥È¹±½¬ˆ°İ…¥ĞõQÉÕ”¤è(€€€€€€€€€€€€€€€Á…å±½…€ôÉ•Á…¥É}¥¹‘•á•Ì¡½‘•á}¡½µ”°‘…Ñ…}¡½µ”¤(€€€€€€€•±¥˜…ÉÌ¹½µµ…¹€ôô€‰‘¥…¹½Í”µÕ…Œˆè(€€€€€€€€€€€Á…å±½…€ô‘¥…¹½Í•}Õ…Œ¡½‘•á}¡½µ”¤(€€€€€€€•±¥˜…ÉÌ¹½µµ…¹€ôô€‰™¥àµÕ…Œˆè(€€€€€€€€€€€¥˜¹½Ğ…ÉÌ¹…ÁÁ±äè(€€€€€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‰™¥àµÕ…Œƒšb¿’ş»šRç–F÷’î“¾òo¢¾ß–#¢şC¢†0‘¥…¹½Í”µÕ…¾ò3–7šb;†»šŞï–*€€´µ…ÁÁ±çˆ¤(€€€€€€€€€€€İ¥Ñ ÁÉ½•ÍÍ}±½¬¡‘…Ñ…}¡½µ”€¼€‰±½­Ìˆ€¼€‰É•Á…¥È¹±½¬ˆ°İ…¥ĞõQÉÕ”¤è(€€€€€€€€€€€€€€€Á…å±½…€ô™¥á}Õ…Œ (€€€€€€€€€€€€€€€€€€€½‘•á}¡½µ”°‘…Ñ…}¡½µ”°(€€€€€€€€€€€€€€€€€€€Í•Ñ}Õ¹•±•Ù…Ñ•õ…ÉÌ¹Í•Ñ}Õ¹•±•Ù…Ñ•°(€€€€€€€€€€€€€€€€€€€…•ÁÑ}İ•…­•É}¥Í½±…Ñ¥½¸õ…ÉÌ¹…•ÁÑ}İ•…­•É}¥Í½±…Ñ¥½¸°(€€€€€€€€€€€€€€€€¤(€€€€€€€•±¥˜…ÉÌ¹½µµ…¹€ôô€‰É•ÍÑ½É”ˆè(€€€€€€€€€€€¥˜¹½Ğ…ÉÌ¹…ÁÁ±äè(€€€€€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‰É•ÍÑ½É”ƒ’òk¢šn[–öO–&7šZ’îÛ¾òo¢¾ß†»¢º“–’’î÷ò[–>ß–æÛšŞï–*€€´µ…ÁÁ±çˆ¤(€€€€€€€€€€€İ¥Ñ ÁÉ½•ÍÍ}±½¬¡‘…Ñ…}¡½µ”€¼€‰±½­Ìˆ€¼€‰É•Á…¥È¹±½¬ˆ°İ…¥ĞõQÉÕ”¤è(€€€€€€€€€€€€€€€Á…å±½…€ôÉ•ÍÑ½É•}‰…­ÕÀ¡½‘•á}¡½µ”°‘…Ñ…}¡½µ”°…ÉÌ¹‰…­ÕÀ¤(€€€€€€€•±¥˜…ÉÌ¹½µµ…¹€ôô€‰İ…Ñ ˆè(€€€€€€€€€€€¥˜¹½Ğ…ÉÌ¹…ÁÁ±äè(€€€€€€€€€€€€€€€É…¥Í”½Ñ½ÉÉÉ½È ‰İ…Ñ ƒ’òk¢«–*£’ş»–’7¾òo–ş¦†ïšb;†»šŞï–*€€´µ…ÁÁ±çˆ¤(€€€€€€€€€€€İ…Ñ ¡½‘•á}¡½µ”°‘…Ñ…}¡½µ”°µ…à Ô¸À°…ÉÌ¹¥¹Ñ•ÉÙ…°¤¤(€€€€€€€€€€€É•ÑÕÉ¸€À(€€€€€€€•±Í”è(€€€€€€€€€€€Á…ÉÍ•È¹•ÉÉ½È ‰Õ¹­¹½İ¸½µµ…¹ˆ¤(€€€€€€€€€€€É•ÑÕÉ¸€ĞÀ(€€€•á•ÁĞU¹ÍÕÁÁ½ÉÑ•‘M¡•µ„…Ì•áŒè(€€€€€€€Á…å±½…€ôÉ•ÍÕ±Ğ (€€€€€€€€€€€…ÉÌ¹½µµ…¹°(€€€€€€€€€€€€‰Õ¹ÍÕÁÁ½ÉÑ•ˆ°(€€€€€€€€€€€É•‘…Ñ}Ñ•áĞ¡•áŒ¤°(€€€€€€€€€€€¹•áÑ}ÍÑ•ÁÌõl‹’â7¢š–òë¢†3’ş»šRç¾òoš>C’ê“¢ÇšV?š*—–F(‰t°(€€€€€€€€€€€ÁÉ¥Ù…äô‰É•‘…Ñ•ˆ°(€€€€€€€€¤(€€€•á•ÁĞ€¡½Ñ½ÉÉÉ½È°¥±•9½Ñ½Õ¹‘ÉÉ½È°A•Éµ¥ÍÍ¥½¹ÉÉ½È°ÍÅ±¥Ñ”Ì¹ÉÉ½È°=MÉÉ½È°©Í½¸¹)M=9•½‘•ÉÉ½È¤…Ì•áŒè(€€€€€€€Á…å±½…€ôÉ•ÍÕ±Ğ (€€€€€€€€€€€…ÉÌ¹½µµ…¹°(€€€€€€€€€€€€‰™…¥±•ˆ°(€€€€€€€€€€€É•‘…Ñ}Ñ•áĞ¡•áŒ¤°(€€€€€€€€€€€¹•áÑ}ÍÑ•ÁÌõl‹–Ï¦^´½‘•àƒ–B;¦7¢¾W¾ò3š"[š>C’ê“¢ÇšV?š*—–F(‰t°(€€€€€€€€€€€ÁÉ¥Ù…äô‰É•‘…Ñ•ˆ°(€€€€€€€€¤(€€€•µ¥Ğ¡Á…å±½…°©Í½¹}½ÕÑÁÕĞõ©Í½¹}½ÕÑÁÕĞ°½ÕÑÁÕĞõ½ÕÑÁÕĞ¤(€€€É•ÑÕÉ¸a%Q}=L¹•Ğ¡Á…å±½…‘l‰ÍÑ…ÑÕÌ‰t°€ĞÀ¤(()¥˜}}¹…µ•}|€ôô€‰}}µ…¥¹}|ˆè(€€€É…¥Í”MåÍÑ•µá¥Ğ¡µ…¥¸ ¤¤
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def bytes_sha256(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def file_snapshot(path: Path) -> FileSnapshot:
+    if not path.exists():
+        return FileSnapshot(False, 0, 0, "")
+    stat = path.stat()
+    return FileSnapshot(True, stat.st_mtime_ns, stat.st_size, file_sha256(path))
+
+
+def snapshots_match(left: FileSnapshot, right: FileSnapshot) -> bool:
+    return left == right
+
+
+def remember_self_write(path: Path, digest: str) -> None:
+    _SELF_WRITES[str(path.resolve())] = (digest, time.monotonic() + SELF_WRITE_TTL_SECONDS)
+
+
+def consume_self_write(path: Path) -> bool:
+    key = str(path.resolve())
+    item = _SELF_WRITES.get(key)
+    if item is None:
+        return False
+    digest, expires = item
+    if time.monotonic() > expires:
+        _SELF_WRITES.pop(key, None)
+        return False
+    try:
+        current = file_sha256(path)
+    except OSError:
+        return False
+    if current != digest:
+        return False
+    _SELF_WRITES.pop(key, None)
+    return True
+
+
+def codex_desktop_running() -> bool:
+    if os.name != "nt":
+        return False
+
+    class ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_ulong),
+            ("cntUsage", ctypes.c_ulong),
+            ("th32ProcessID", ctypes.c_ulong),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.c_ulong),
+            ("cntThreads", ctypes.c_ulong),
+            ("th32ParentProcessID", ctypes.c_ulong),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_ulong),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    invalid_handle = ctypes.c_void_p(-1).value
+    if not snapshot or snapshot == invalid_handle:
+        return True
+    entry = ProcessEntry32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    try:
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return True
+        while True:
+            name = entry.szExeFile.casefold()
+            if name in {"codex.exe", "chatgpt.exe"}:
+                return True
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return False
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+
+def codex_state_is_quiet(codex_home: Path, observation_seconds: float = 0.25) -> bool:
+    """Return False when Codex is changing or exclusively holding a repair target."""
+    if _same_path(codex_home, default_codex_home()) and codex_desktop_running():
+        return False
+    paths = [
+        catalog_path(codex_home),
+        codex_home / "session_index.jsonl",
+        codex_home / ".codex-global-state.json",
+    ]
+    try:
+        before = [file_snapshot(path) for path in paths]
+        time.sleep(observation_seconds)
+        after = [file_snapshot(path) for path in paths]
+    except (OSError, PermissionError):
+        return False
+    return before == after
+
+
+def new_backup_id() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+
+
+def target_files(codex_home: Path) -> dict[str, Path]:
+    return {
+        "catalog": catalog_path(codex_home),
+        "session_index": codex_home / "session_index.jsonl",
+        "global_state": codex_home / ".codex-global-state.json",
+        "config": codex_home / "config.toml",
+    }
+
+
+def create_backup(data_home: Path, codex_home: Path, keys: list[str], kind: str) -> str:
+    backup_id = new_backup_id()
+    backup_dir = data_home / "backups" / backup_id
+    backup_dir.mkdir(parents=True, exist_ok=False)
+    files: list[dict[str, Any]] = []
+    targets = target_files(codex_home)
+    for key in keys:
+        target = targets[key]
+        stored_name = BACKUP_FILE_NAMES[key]
+        entry: dict[str, Any] = {
+            "key": key,
+            "stored": stored_name,
+            "present": target.exists(),
+        }
+        if not target.exists():
+            files.append(entry)
+            continue
+        stored = backup_dir / stored_name
+        if key == "catalog":
+            sqlite_backup(target, stored)
+        else:
+            shutil.copy2(target, stored)
+        entry["size"] = stored.stat().st_size
+        entry["sha256"] = file_sha256(stored)
+        files.append(entry)
+    manifest = {
+        "schema_version": 2,
+        "backup_id": backup_id,
+        "created_at": utc_now(),
+        "kind": kind,
+        "files": files,
+    }
+    (backup_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return backup_id
+
+
+def append_session_index(index_path: Path, threads: list[ThreadRow], retries: int = 5) -> int:
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(retries):
+        exists = index_path.exists()
+        original = index_path.read_bytes() if exists else b""
+        before = file_snapshot(index_path)
+        known: dict[str, str] = {}
+        for raw_line in original.decode("utf-8", errors="replace").splitlines():
+            try:
+                item = json.loads(raw_line)
+                if isinstance(item.get("id"), str) and isinstance(item.get("thread_name"), str):
+                    known[item["id"]] = item["thread_name"]
+            except (json.JSONDecodeError, TypeError):
+                continue
+        pending = [thread for thread in threads if known.get(thread.thread_id) != thread.title]
+        if not pending:
+            return 0
+        suffix = bytearray()
+        if original and not original.endswith((b"\n", b"\r")):
+            suffix.extend(b"\n")
+        for thread in pending:
+            updated = datetime.fromtimestamp(thread.updated_at, timezone.utc).isoformat().replace("+00:00", "Z")
+            suffix.extend((json.dumps({
+                "id": thread.thread_id,
+                "thread_name": thread.title,
+                "updated_at": updated,
+            }, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        temporary = index_path.with_name(index_path.name + f".doctor-{os.getpid()}.tmp")
+        try:
+            with temporary.open("wb") as handle:
+                handle.write(original)
+                handle.write(suffix)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if not snapshots_match(before, file_snapshot(index_path)):
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            os.replace(temporary, index_path)
+            expected = original + bytes(suffix)
+            if index_path.read_bytes() == expected:
+                remember_self_write(index_path, bytes_sha256(expected))
+                return len(pending)
+            time.sleep(0.05 * (attempt + 1))
+        finally:
+            temporary.unlink(missing_ok=True)
+    raise LiveStateConflict("live_state_conflictï¼šä¼šè¯ç´¢å¼•æŒç»­å˜åŒ–ï¼›å·²åœæ­¢ï¼Œæœªå¼ºè¡Œè¦†ç›–ã€‚")
+
+
+UPSERT_SQL = """
+INSERT INTO local_thread_catalog (
+  host_id, thread_id, display_title, source_created_at, source_updated_at,
+  cwd, source_kind, source_detail, model_provider, git_branch,
+  observation_sequence, missing_candidate
+) VALUES ('local', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0)
+ON CONFLICT(host_id, thread_id) DO UPDATE SET
+  display_title=excluded.display_title,
+  source_created_at=excluded.source_created_at,
+  source_updated_at=excluded.source_updated_at,
+  cwd=excluded.cwd,
+  source_kind=excluded.source_kind,
+  source_detail=excluded.source_detail,
+  model_provider=excluded.model_provider,
+  git_branch=excluded.git_branch,
+  observation_sequence=excluded.observation_sequence,
+  missing_candidate=0
+WHERE excluded.source_updated_at IS NOT local_thread_catalog.source_updated_at
+   OR local_thread_catalog.display_title IS NOT excluded.display_title
+   OR local_thread_catalog.source_created_at IS NOT excluded.source_created_at
+   OR local_thread_catalog.cwd IS NOT excluded.cwd
+   OR local_thread_catalog.source_kind IS NOT excluded.source_kind
+   OR local_thread_catalog.model_provider IS NOT excluded.model_provider
+   OR local_thread_catalog.git_branch IS NOT excluded.git_branch
+   OR local_thread_catalog.missing_candidate != 0
+"""
+
+
+def repair_catalog(path: Path, threads: list[ThreadRow], archived: list[str]) -> dict[str, int]:
+    with closing(connect_rw(path)) as con:
+        validate_catalog_schema(con)
+        con.execute("BEGIN IMMEDIATE")
+        state = con.execute(
+            "SELECT observation_sequence FROM local_thread_catalog_sync_state WHERE host_id='local'"
+        ).fetchone()
+        sequence = int(state[0] if state else 0)
+        changed = 0
+        for thread in threads:
+            sequence += 1
+            before = con.total_changes
+            con.execute(UPSERT_SQL, (
+                thread.thread_id, thread.title, thread.created_at, thread.updated_at,
+                thread.cwd, thread.source_kind, thread.model_provider, thread.git_branch, sequence,
+            ))
+            changed += con.total_changes - before
+        removed = 0
+        if archived:
+            placeholders = ",".join("?" for _ in archived)
+            before = con.total_changes
+            con.execute(
+                f"DELETE FROM local_thread_catalog WHERE host_id='local' AND thread_id IN ({placeholders})",
+                archived,
+            )
+            removed = con.total_changes - before
+        watermark = max((thread.updated_at for thread in threads), default=None)
+        con.execute(
+            """
+            INSERT INTO local_thread_catalog_sync_state
+              (host_id, watermark_updated_at, initial_build_complete, observation_sequence)
+            VALUES ('local', ?, 1, ?)
+            ON CONFLICT(host_id) DO UPDATE SET
+              watermark_updated_at=excluded.watermark_updated_at,
+              initial_build_complete=1,
+              observation_sequence=MAX(local_thread_catalog_sync_state.observation_sequence,
+                                       excluded.observation_sequence)
+            """,
+            (watermark, sequence),
+        )
+        if changed or removed:
+            con.execute("UPDATE local_thread_catalog_metadata SET catalog_revision=catalog_revision+1 WHERE id=1")
+        con.commit()
+    return {"catalog_inserted_or_updated": changed, "catalog_archived_removed": removed}
+
+
+def atomic_json_update(
+    path: Path,
+    transform: Callable[[dict[str, Any]], int],
+    retries: int = 5,
+    cooldown: float = 0.05,
+) -> int:
+    """Merge against the latest JSON and verify an atomic replacement survived."""
+    for attempt in range(retries):
+        original = path.read_bytes()
+        before = file_snapshot(path)
+        try:
+            data = json.loads(original.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise UnsupportedSchema(f"{path.name} æ— æ³•è§£æï¼š{exc}") from exc
+        if not isinstance(data, dict):
+            raise UnsupportedSchema(f"{path.name} é¡¶å±‚ä¸æ˜¯å¯¹è±¡")
+        changed = int(transform(data))
+        if not changed:
+            return 0
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        expected_digest = bytes_sha256(encoded)
+        temporary = path.with_name(path.name + f".doctor-{os.getpid()}.tmp")
+        try:
+            with temporary.open("wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if not snapshots_match(before, file_snapshot(path)):
+                time.sleep(cooldown * (attempt + 1))
+                continue
+            os.replace(temporary, path)
+            try:
+                verification = path.read_bytes()
+            except OSError:
+                verification = b""
+            if verification == encoded and bytes_sha256(verification) == expected_digest:
+                remember_self_write(path, expected_digest)
+                return changed
+            time.sleep(cooldown * (attempt + 1))
+        finally:
+            temporary.unlink(missing_ok=True)
+    raise LiveStateConflict(
+        "live_state_conflictï¼šCodex å…¨å±€çŠ¶æ€è¿ç»­è¦†ç›–ä¿®å¤å™¨å†™å…¥ï¼›å·²è¾¾åˆ°é‡è¯•ä¸Šé™å¹¶è¿›å…¥å†·å´ã€‚"
+    )
+
+
+def repair_projectless_state(
+    path: Path,
+    threads: list[ThreadRow],
+    workspace_root: Path | None = None,
+    created_directories: list[Path] | None = None,
+) -> int:
+    if not path.exists():
+        return 0
+
+    def transform(data: dict[str, Any]) -> int:
+        ids = data.setdefault("projectless-thread-ids", [])
+        hints = data.setdefault("thread-workspace-root-hints", {})
+        outputs = data.setdefault("thread-projectless-output-directories", {})
+        if not isinstance(ids, list) or not isinstance(hints, dict) or not isinstance(outputs, dict):
+            raise UnsupportedSchema("projectless æ˜ å°„æ ¼å¼ä¸å—æ”¯æŒ")
+        known = {item for item in ids if isinstance(item, str)}
+        project_roots = registered_project_roots(data)
+        reserved = {
+            str(Path(item).parent).casefold()
+            for item in outputs.values()
+            if isinstance(item, str) and item
+        }
+        changed = 0
+        for thread in threads:
+            if not thread.missing_desktop_registration or thread.thread_id in known:
+                continue
+            if is_registered_project_path(thread.cwd, project_roots):
+                continue
+            root = choose_projectless_root(thread, data, workspace_root)
+            if root is None:
+                continue
+            output = planned_projectless_output(thread, root, reserved)
+            ids.append(thread.thread_id)
+            known.add(thread.thread_id)
+            hints[thread.thread_id] = root
+            outputs[thread.thread_id] = str(output)
+            plans.append(output)
+            changed += 1
+        return changed
+
+    plans: list[Path] = []
+    changed = atomic_json_update(path, transform)
+    for output in plans:
+        if output.exists():
+            continue
+        output.mkdir(parents=True, exist_ok=False)
+        if created_directories is not None:
+            created_directories.append(output)
+    return changed
+
+
+def record_live_state_conflict(data_home: Path) -> None:
+    path = data_home / "events" / "live-state-conflicts.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        values = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        values = []
+    if not isinstance(values, list):
+        values = []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    kept: list[str] = []
+    for value in values:
+        try:
+            timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if timestamp >= cutoff:
+            kept.append(str(value))
+    kept.append(utc_now())
+    temporary = path.with_name(path.name + f".doctor-{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(kept, separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def remove_created_output_directories(paths: list[Path]) -> None:
+    for output in reversed(paths):
+        current = output
+        for _ in range(3):
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            current = current.parent
+
+
+def repair_indexes(
+    codex_home: Path,
+    data_home: Path,
+    workspace_root: Path | None = None,
+) -> dict[str, Any]:
+    if not codex_state_is_quiet(codex_home):
+        raise DoctorError("Codex ä»åœ¨å†™å…¥æˆ–å ç”¨çŠ¶æ€æ–‡ä»¶ï¼›å·²åœ¨å¤‡ä»½å’Œä¿®æ”¹å‰åœæ­¢ã€‚è¯·å®Œå…¨å…³é—­ Codex åé‡è¯•ã€‚")
+    findings, threads, archived = inspect_indexes(codex_home, data_home, workspace_root)
+    repair_count = sum(findings[key] for key in (
+        "catalog_missing_or_stale", "session_index_missing_or_stale",
+        "safe_projectless_mappings", "archived_catalog_entries",
+    ))
+    if not repair_count:
+        return result("repair-index", "healthy", "æ²¡æœ‰éœ€è¦ä¿®æ”¹çš„æ´¾ç”Ÿç´¢å¼•ã€‚", findings=findings)
+    backup_id = create_backup(
+        data_home, codex_home, ["catalog", "session_index", "global_state"], "repair-index"
+    )
+    backup_dir = data_home / "backups" / backup_id
+    created_directories: list[Path] = []
+    try:
+        changes = repair_catalog(catalog_path(codex_home), threads, archived)
+        changes["session_index_appended"] = append_session_index(
+            codex_home / "session_index.jsonl", threads
+        )
+        changes["projectless_registrations_added"] = repair_projectless_state(
+            codex_home / ".codex-global-state.json",
+            threads,
+            workspace_root,
+            created_directories,
+        )
+        verification = audit(codex_home, data_home, workspace_root)
+        if verification["status"] == "repairable":
+            raise DoctorError("ä¿®å¤åå¤æ£€ä»å‘ç°æ´¾ç”Ÿç´¢å¼•ä¸ä¸€è‡´ã€‚")
+    except Exception as exc:
+        if isinstance(exc, LiveStateConflict):
+            record_live_state_conflict(data_home)
+        try:
+            entries = load_backup_entries(backup_dir, expected_backup_id=backup_id)
+            apply_backup_entries(codex_home, backup_dir, entries)
+            remove_created_output_directories(created_directories)
+        except Exception as rollback_exc:
+            raise DoctorError(
+                "ä¿®å¤ä¸­æ–­ä¸”è‡ªåŠ¨å›æ»šå¤±è´¥ï¼›è¯·ä¿ç•™å¤‡ä»½å¹¶åœæ­¢ä½¿ç”¨ï¼š"
+                + redact_text(rollback_exc)
+            ) from exc
+        raise DoctorError(
+            "ä¿®å¤æœªå®Œæˆï¼Œå·²è‡ªåŠ¨æ¢å¤åŸæ–‡ä»¶ï¼š" + redact_text(exc)
+        ) from exc
+    final_status = "healthy" if verification["status"] == "healthy" else "warning"
+    summary = (
+        "æ´¾ç”Ÿç´¢å¼•ä¿®å¤å®Œæˆã€‚è¯·å®Œå…¨é‡å¯ Codexã€‚"
+        if final_status == "healthy"
+        else "å®‰å…¨çš„æ´¾ç”Ÿç´¢å¼•å·²ä¿®å¤ï¼›ä»æœ‰äº‹é¡¹éœ€è¦ç”¨æˆ·ç¡®è®¤ã€‚"
+    )
+    return result(
+        "repair-index", final_status, summary,
+        backup_id=backup_id, changes=changes, verified=True,
+        verification_status=verification["status"],
+    )
+
+
+def parse_simple_toml(path: Path) -> dict[tuple[str, str], Any]:
+    values: dict[tuple[str, str], Any] = {}
+    if not path.exists():
+        return values
+    section = ""
+    for raw in path.read_text(encoding="utf-8", errors="strict").splitlines():
+        stripped = raw.strip()
+        header = re.fullmatch(r"\[([^\]]+)\]", stripped)
+        if header:
+            section = header.group(1).strip()
+            continue
+        if not stripped or stripped.startswith("#") or "=" not in raw:
+            continue
+        key, raw_value = raw.split("=", 1)
+        key = key.strip()
+        value_text = raw_value.split("#", 1)[0].strip()
+        if value_text.lower() in {"true", "false"}:
+            value: Any = value_text.lower() == "true"
+        elif len(value_text) >= 2 and value_text[0] == value_text[-1] and value_text[0] in {'"', "'"}:
+            value = value_text[1:-1]
+        else:
+            value = value_text
+        values[(section, key)] = value
+    return values
+
+
+def set_toml_value(text: str, section: str, key: str, value: bool | str) -> str:
+    lines = text.splitlines(keepends=True)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    encoded = "true" if value is True else "false" if value is False else json.dumps(value)
+    section_start: int | None = None
+    section_end = len(lines)
+    current = ""
+    key_line: int | None = None
+    for index, line in enumerate(lines):
+        header = re.fullmatch(r"\s*\[([^\]]+)\]\s*(?:#.*)?(?:\r?\n)?", line)
+        if header:
+            if section_start is not None and section_end == len(lines):
+                section_end = index
+            current = header.group(1).strip()
+            if current == section:
+                section_start = index
+                section_end = len(lines)
+            continue
+        if current == section and re.match(rf"\s*{re.escape(key)}\s*=", line):
+            key_line = index
+            break
+    if key_line is not None:
+        line = lines[key_line]
+        ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+        body = line[:-len(ending)] if ending else line
+        comment_index = body.find("#")
+        comment = ""
+        if comment_index >= 0:
+            comment = " " + body[comment_index:].lstrip()
+            body = body[:comment_index]
+        prefix_match = re.match(rf"(\s*{re.escape(key)}\s*=\s*)", body)
+        prefix = prefix_match.group(1) if prefix_match else f"{key} = "
+        lines[key_line] = prefix + encoded + comment + ending
+        return "".join(lines)
+    if section_start is not None:
+        lines.insert(section_end, f"{key} = {encoded}{newline}")
+        return "".join(lines)
+    separator = "" if not text or text.endswith(("\n", "\r")) else newline
+    return text + separator + f"[{section}]{newline}{key} = {encoded}{newline}"
+
+
+def candidate_log_directories(codex_home: Path) -> list[Path]:
+    local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    candidates = [codex_home / "log", codex_home / "logs", local / "OpenAI" / "Codex" / "logs"]
+    packages = local / "Packages"
+    try:
+        if packages.exists():
+            for package in packages.glob("OpenAI.Codex*"):
+                candidates.extend([package / "LocalState", package / "LocalCache"])
+    except OSError:
+        pass
+    return candidates
+
+
+def scan_uac_logs(codex_home: Path, max_files: int = 200) -> dict[str, Any]:
+    cutoff = time.time() - 14 * 24 * 60 * 60
+    files: list[Path] = []
+    for directory in candidate_log_directories(codex_home):
+        try:
+            exists = directory.exists()
+        except OSError:
+            exists = False
+        if not exists:
+            continue
+        try:
+            for path in directory.rglob("*"):
+                if len(files) >= max_files:
+                    break
+                try:
+                    if path.is_file() and path.suffix.lower() in {".log", ".txt", ".jsonl"} and path.stat().st_mtime >= cutoff:
+                        files.append(path)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    setup_hits = 0
+    refresh_hits = 0
+    ports: set[int] = set()
+    for path in files:
+        try:
+            with path.open("rb") as handle:
+                size = path.stat().st_size
+                if size > 524288:
+                    handle.seek(-524288, os.SEEK_END)
+                text = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        lowered = text.lower()
+        setup_hits += lowered.count("codex-windows-sandbox-setup.exe")
+        setup_hits += lowered.count("sandbox setup required")
+        refresh_hits += lowered.count("setup refresh")
+        for match in re.finditer(
+            r"(?:stored_ports|desired_ports|proxy[_ -]?port|local[_ -]?port)[^0-9]{0,40}(\d{4,5})",
+            lowered,
+        ):
+            port = int(match.group(1))
+            if 1024 <= port <= 65535:
+                ports.add(port)
+    return {
+        "recent_log_files_scanned": len(files),
+        "sandbox_setup_markers": setup_hits,
+        "setup_refresh_markers": refresh_hits,
+        "distinct_dynamic_ports": len(ports),
+        "dynamic_port_change_detected": len(ports) >= 2,
+    }
+
+
+def diagnose_uac(codex_home: Path) -> dict[str, Any]:
+    config = codex_home / "config.toml"
+    if not config.exists():
+        return result(
+            "diagnose-uac", "warning", "æ‰¾ä¸åˆ° config.tomlï¼›æœªä¿®æ”¹ä»»ä½•è®¾ç½®ã€‚",
+            findings={"config_found": False}, next_steps=["ç¡®è®¤ CODEX_HOME åé‡è¯•"], privacy="redacted",
+        )
+    values = parse_simple_toml(config)
+    network_proxy = values.get(("features", "network_proxy"))
+    network_access = values.get(("sandbox_workspace_write", "network_access"))
+    windows_sandbox = values.get(("windows", "sandbox"))
+    sandbox_mode = values.get(("", "sandbox_mode"))
+    logs = scan_uac_logs(codex_home)
+    conflict = network_proxy is True and (
+        logs["dynamic_port_change_detected"]
+        or logs["sandbox_setup_markers"] > 0
+        or logs["setup_refresh_markers"] > 0
+    )
+    findings = {
+        "config_found": True,
+        "sandbox_mode": sandbox_mode,
+        "windows_sandbox": windows_sandbox,
+        "workspace_write_network_access": network_access,
+        "experimental_network_proxy": network_proxy,
+        "network_proxy_setup_conflict": conflict,
+        **logs,
+    }
+    if conflict:
+        status = "repairable"
+        summary = "æ£€æµ‹åˆ°å®éªŒæ€§ network_proxy ä¸é‡å¤æ²™ç®± setup/åŠ¨æ€ç«¯å£è¯æ®åŒæ—¶å­˜åœ¨ã€‚"
+        next_steps = ["è¿è¡Œ fix-uac --applyï¼Œç„¶åå®Œå…¨é‡å¯ Codex"]
+    elif network_proxy is True:
+        status = "warning"
+        summary = "network_proxy å·²å¼€å¯ï¼Œä½†å½“å‰æ—¥å¿—ä¸è¶³ä»¥è¯æ˜å®ƒé€ æˆé‡å¤ UACï¼›ä¸ä¼šè‡ªåŠ¨ä¿®æ”¹ã€‚"
+        next_steps = ["å†æ¬¡è§¦å‘ä¸€æ¬¡é—®é¢˜åé‡è·‘ diagnose-uac"]
+    elif windows_sandbox == "elevated":
+        status = "warning"
+        summary = "Windows æ²™ç®±å¤„äº elevatedï¼›éœ€è¦ç®¡ç†å‘˜ setup çš„æ¦‚ç‡è¾ƒé«˜ã€‚"
+        next_steps = ["é˜…è¯»é«˜çº§ç« èŠ‚åå†å†³å®šæ˜¯å¦åˆ‡æ¢ unelevated"]
+    else:
+        status = "healthy"
+        summary = "æœªæ£€æµ‹åˆ°å·²çŸ¥çš„ network_proxy é‡å¤ setup å†²çªã€‚"
+        next_steps = []
+    return result("diagnose-uac", status, summary, findings=findings, next_steps=next_steps, privacy="redacted")
+
+
+def fix_uac(
+    codex_home: Path,
+    data_home: Path,
+    *,
+    set_unelevated: bool,
+    accept_weaker_isolation: bool,
+) -> dict[str, Any]:
+    if set_unelevated and not accept_weaker_isolation:
+        raise DoctorError("åˆ‡æ¢ unelevated å¿…é¡»åŒæ—¶æ·»åŠ  --accept-weaker-isolationã€‚")
+    diagnosis = diagnose_uac(codex_home)
+    config = codex_home / "config.toml"
+    if not config.exists():
+        raise DoctorError("æ‰¾ä¸åˆ° config.tomlï¼›å·²åœæ­¢ã€‚")
+    findings = diagnosis.get("findings", {})
+    changes: list[str] = []
+    original = config.read_text(encoding="utf-8")
+    updated = original
+    if findings.get("network_proxy_setup_conflict"):
+        updated = set_toml_value(updated, "features", "network_proxy", False)
+        changes.append("features.network_proxy: true -> false")
+    if set_unelevated and findings.get("windows_sandbox") != "unelevated":
+        updated = set_toml_value(updated, "windows", "sandbox", "unelevated")
+        changes.append("windows.sandbox -> unelevated")
+    if not changes:
+        return result(
+            "fix-uac", "healthy", "æ²¡æœ‰æ»¡è¶³å®‰å…¨ä¿®æ”¹æ¡ä»¶çš„è®¾ç½®ï¼›æœªä¿®æ”¹ config.tomlã€‚",
+            diagnosis=diagnosis,
+        )
+    backup_id = create_backup(data_home, codex_home, ["config"], "fix-uac")
+    backup_dir = data_home / "backups" / backup_id
+    temporary = config.with_name(config.name + f".doctor-{os.getpid()}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(updated)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, config)
+        verify = parse_simple_toml(config)
+        if "features.network_proxy: true -> false" in changes and verify.get(("features", "network_proxy")) is not False:
+            raise DoctorError("å†™å…¥åéªŒè¯ network_proxy å¤±è´¥ã€‚")
+        if set_unelevated and verify.get(("windows", "sandbox")) != "unelevated":
+            raise DoctorError("å†™å…¥åéªŒè¯ windows.sandbox å¤±è´¥ã€‚")
+        preserved_keys = (
+            ("", "sandbox_mode"),
+            ("sandbox_workspace_write", "network_access"),
+        )
+        if any(verify.get(key) != findings.get({
+            ("", "sandbox_mode"): "sandbox_mode",
+            ("sandbox_workspace_write", "network_access"): "workspace_write_network_access",
+        }[key]) for key in preserved_keys):
+            raise DoctorError("å†™å…¥åå‘ç°éç›®æ ‡æ²™ç®±è®¾ç½®å‘ç”Ÿå˜åŒ–ã€‚")
+    except Exception as exc:
+        try:
+            entries = load_backup_entries(backup_dir, expected_backup_id=backup_id)
+            apply_backup_entries(codex_home, backup_dir, entries)
+        except Exception as rollback_exc:
+            raise DoctorError(
+                "é…ç½®ä¿®å¤ä¸­æ–­ä¸”è‡ªåŠ¨å›æ»šå¤±è´¥ï¼›è¯·åœæ­¢ä½¿ç”¨ï¼š" + redact_text(rollback_exc)
+            ) from exc
+        raise DoctorError("é…ç½®ä¿®å¤æœªå®Œæˆï¼Œå·²è‡ªåŠ¨æ¢å¤åŸæ–‡ä»¶ï¼š" + redact_text(exc)) from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+    return result(
+        "fix-uac", "healthy", "é…ç½®ä¿®å¤å®Œæˆã€‚è¯·å®Œå…¨é€€å‡ºå¹¶é‡æ–°æ‰“å¼€ Codexã€‚",
+        backup_id=backup_id,
+        changes=changes,
+        preserved={
+            "sandbox_mode": verify.get(("", "sandbox_mode")),
+            "workspace_write_network_access": verify.get(("sandbox_workspace_write", "network_access")),
+        },
+    )
+
+
+def atomic_restore(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + f".doctor-restore-{os.getpid()}.tmp")
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def atomic_sqlite_restore(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + f".doctor-restore-{os.getpid()}.tmp")
+    try:
+        temporary.unlink(missing_ok=True)
+        sqlite_backup(source, temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def load_backup_entries(
+    backup_dir: Path,
+    *,
+    expected_backup_id: str | None = None,
+) -> list[dict[str, Any]]:
+    manifest_path = backup_dir / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DoctorError(f"å¤‡ä»½æ¸…å•æ— æ³•è¯»å–ï¼š{exc}") from exc
+    schema_version = manifest.get("schema_version")
+    if schema_version not in {1, 2}:
+        raise DoctorError("å¤‡ä»½æ¸…å•ç‰ˆæœ¬ä¸å—æ”¯æŒã€‚")
+    if expected_backup_id is not None and manifest.get("backup_id") != expected_backup_id:
+        raise DoctorError("å¤‡ä»½ç¼–å·ä¸æ¸…å•ä¸ä¸€è‡´ã€‚")
+    entries = manifest.get("files")
+    if not isinstance(entries, list) or not entries:
+        raise DoctorError("å¤‡ä»½æ¸…å•ä¸­æ²¡æœ‰å¯æ¢å¤æ–‡ä»¶ã€‚")
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("key") not in BACKUP_FILE_NAMES:
+            raise DoctorError("å¤‡ä»½æ¸…å•åŒ…å«æœªçŸ¥æ–‡ä»¶ç±»å‹ã€‚")
+        key = entry["key"]
+        if key in seen:
+            raise DoctorError("å¤‡ä»½æ¸…å•åŒ…å«é‡å¤æ–‡ä»¶ç±»å‹ã€‚")
+        seen.add(key)
+        if entry.get("stored") != BACKUP_FILE_NAMES[key]:
+            raise DoctorError("å¤‡ä»½æ–‡ä»¶åä¸æ¸…å•ä¸ä¸€è‡´ã€‚")
+        present = bool(entry.get("present", True))
+        source = backup_dir / BACKUP_FILE_NAMES[key]
+        if not present:
+            if source.exists():
+                raise DoctorError("å¤‡ä»½æ¸…å•ä¸ç¼ºå¤±æ–‡ä»¶çŠ¶æ€ä¸ä¸€è‡´ã€‚")
+        elif not source.is_file():
+            raise DoctorError(f"å¤‡ä»½æ–‡ä»¶ç¼ºå¤±ï¼š{BACKUP_FILE_NAMES[key]}")
+        elif schema_version == 2:
+            expected_size = entry.get("size")
+            expected_hash = entry.get("sha256")
+            if not isinstance(expected_size, int) or expected_size < 0:
+                raise DoctorError("å¤‡ä»½æ–‡ä»¶å¤§å°è®°å½•æ— æ•ˆã€‚")
+            if not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+                raise DoctorError("å¤‡ä»½æ–‡ä»¶å“ˆå¸Œè®°å½•æ— æ•ˆã€‚")
+            if source.stat().st_size != expected_size or file_sha256(source) != expected_hash:
+                raise DoctorError(f"å¤‡ä»½å®Œæ•´æ€§æ ¡éªŒå¤±è´¥ï¼š{BACKUP_FILE_NAMES[key]}")
+        normalized.append({"key": key, "present": present})
+    return normalized
+
+
+def apply_backup_entries(
+    codex_home: Path,
+    backup_dir: Path,
+    entries: list[dict[str, Any]],
+) -> list[str]:
+    targets = target_files(codex_home)
+    restored: list[str] = []
+    for entry in entries:
+        key = entry["key"]
+        target = targets[key]
+        if not entry["present"]:
+            target.unlink(missing_ok=True)
+        else:
+            source = backup_dir / BACKUP_FILE_NAMES[key]
+            if key == "catalog":
+                atomic_sqlite_restore(source, target)
+            else:
+                atomic_restore(source, target)
+        restored.append(key)
+    return restored
+
+
+def restore_backup(codex_home: Path, data_home: Path, backup_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", backup_id):
+        raise DoctorError("å¤‡ä»½ç¼–å·æ ¼å¼æ— æ•ˆã€‚")
+    backups_root = (data_home / "backups").resolve()
+    backup_dir = (backups_root / backup_id).resolve()
+    if backup_dir.parent != backups_root or not backup_dir.is_dir():
+        raise DoctorError("æ‰¾ä¸åˆ°æŒ‡å®šå¤‡ä»½ç¼–å·ã€‚")
+    entries = load_backup_entries(backup_dir, expected_backup_id=backup_id)
+    keys = [entry["key"] for entry in entries]
+    pre_restore_id = create_backup(data_home, codex_home, keys, "pre-restore")
+    pre_restore_dir = data_home / "backups" / pre_restore_id
+    try:
+        restored = apply_backup_entries(codex_home, backup_dir, entries)
+    except Exception as exc:
+        try:
+            rollback_entries = load_backup_entries(
+                pre_restore_dir, expected_backup_id=pre_restore_id
+            )
+            apply_backup_entries(codex_home, pre_restore_dir, rollback_entries)
+        except Exception as rollback_exc:
+            raise DoctorError(
+                "æ¢å¤ä¸­æ–­ä¸”æ¢å¤å‰çŠ¶æ€å›æ»šå¤±è´¥ï¼›è¯·åœæ­¢ä½¿ç”¨ï¼š" + redact_text(rollback_exc)
+            ) from exc
+        raise DoctorError("æ¢å¤æœªå®Œæˆï¼Œå·²å›åˆ°æ¢å¤å‰çŠ¶æ€ï¼š" + redact_text(exc)) from exc
+    return result(
+        "restore", "healthy", "å¤‡ä»½æ¢å¤å®Œæˆã€‚è¯·å®Œå…¨é‡å¯ Codexã€‚",
+        restored_backup_id=backup_id, pre_restore_backup_id=pre_restore_id, restored=restored,
+    )
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_ulong), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def _blob_from_bytes(payload: bytes) -> tuple[_DataBlob, Any]:
+    buffer = ctypes.create_string_buffer(payload or b"\0")
+    blob = _DataBlob(len(payload), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)))
+    return blob, buffer
+
+
+def dpapi_protect(payload: bytes) -> bytes:
+    if os.name != "nt":
+        raise UnsupportedSchema("DPAPI ä»…åœ¨ Windows å½“å‰ç”¨æˆ·ä¸Šä¸‹æ–‡ä¸­å¯ç”¨ã€‚")
+    source, source_buffer = _blob_from_bytes(payload)
+    output = _DataBlob()
+    flags = 0x1  # CRYPTPROTECT_UI_FORBIDDEN
+    ok = ctypes.windll.crypt32.CryptProtectData(
+        ctypes.byref(source), "CodexThreadDoctor", None, None, None, flags, ctypes.byref(output)
+    )
+    del source_buffer
+    if not ok:
+        raise DoctorError("DPAPI åŠ å¯†å¤±è´¥ã€‚")
+    try:
+        return ctypes.string_at(output.pbData, output.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(output.pbData)
+
+
+def dpapi_unprotect(payload: bytes) -> bytes:
+    if os.name != "nt":
+        raise UnsupportedSchema("DPAPI ä»…åœ¨ Windows å½“å‰ç”¨æˆ·ä¸Šä¸‹æ–‡ä¸­å¯ç”¨ã€‚")
+    source, source_buffer = _blob_from_bytes(payload)
+    output = _DataBlob()
+    flags = 0x1
+    ok = ctypes.windll.crypt32.CryptUnprotectData(
+        ctypes.byref(source), None, None, None, None, flags, ctypes.byref(output)
+    )
+    del source_buffer
+    if not ok:
+        raise DoctorError("DPAPI è§£å¯†å¤±è´¥ï¼›æ•°æ®å¯èƒ½å±äºå…¶ä»– Windows ç”¨æˆ·æˆ–å·²æŸåã€‚")
+    try:
+        return ctypes.string_at(output.pbData, output.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(output.pbData)
+
+
+def read_encrypted_json(path: Path, default: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not path.exists():
+        return dict(default or {})
+    raw = path.read_bytes()
+    if not raw.startswith(b"CTD4\0"):
+        raise UnsupportedSchema("åŠ å¯†å…ƒæ•°æ®æ ¼å¼ä¸å—æ”¯æŒã€‚")
+    try:
+        value = json.loads(dpapi_unprotect(raw[5:]).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UnsupportedSchema("åŠ å¯†å…ƒæ•°æ®æ— æ³•è§£æã€‚") from exc
+    if not isinstance(value, dict):
+        raise UnsupportedSchema("åŠ å¯†å…ƒæ•°æ®é¡¶å±‚ä¸æ˜¯å¯¹è±¡ã€‚")
+    return value
+
+
+def write_encrypted_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plaintext = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded = b"CTD4\0" + dpapi_protect(plaintext)
+    temporary = path.with_name(path.name + f".doctor-{os.getpid()}.tmp")
+    try:
+        with temporary.open("wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        if read_encrypted_json(path) != value:
+            raise DoctorError("åŠ å¯†å…ƒæ•°æ®å†™å…¥åéªŒè¯å¤±è´¥ã€‚")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _parse_timestamp(value: object) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _retained(values: object, days: int, now: datetime) -> list[dict[str, Any]]:
+    if not isinstance(values, list):
+        return []
+    cutoff = now - timedelta(days=days)
+    return [
+        item for item in values
+        if isinstance(item, dict)
+        and (stamp := _parse_timestamp(item.get("recorded_at"))) is not None
+        and stamp >= cutoff
+    ]
+
+
+def metadata_path(data_home: Path) -> Path:
+    return data_home / "state" / "metadata.dpapi"
+
+
+def update_metadata_snapshot(codex_home: Path, data_home: Path) -> dict[str, Any]:
+    state_db = discover_state_db(codex_home)
+    active, archived, subagents = read_thread_inventory(state_db)
+    global_state = read_global_state(codex_home / ".codex-global-state.json") or {}
+    projectless = set(string_list(global_state.get("projectless-thread-ids")))
+    project_roots = registered_project_roots(global_state)
+    now = datetime.now(timezone.utc)
+    state = read_encrypted_json(metadata_path(data_home), {"schema_version": 1})
+    snapshots = _retained(state.get("snapshots"), 30, now)
+    records: list[dict[str, Any]] = []
+    for thread in [*active, *archived, *subagents]:
+        records.append({
+            "task_id": thread.thread_id,
+            "title": thread.title,
+            "updated_at": thread.updated_at,
+            "type": "subagent" if thread.thread_source == "subagent" else "user",
+            "archived": thread.archived,
+            "project_membership": "project" if is_registered_project_path(thread.cwd, project_roots)
+            else "projectless" if thread.thread_id in projectless else "unmapped",
+            "cwd_fingerprint": bytes_sha256(os.path.normcase(thread.cwd).encode("utf-8")),
+            "source_exists": bool(thread.rollout_path and Path(normalize_cwd(thread.rollout_path)).exists()),
+            "derived_index_expected": not thread.archived and thread.thread_source != "subagent",
+        })
+    snapshots.append({"recorded_at": utc_now(), "tasks": records})
+    state.update({
+        "schema_version": 1,
+        "snapshots": snapshots,
+        "events": _retained(state.get("events"), 7, now),
+        "recovery_relations": state.get("recovery_relations", []),
+    })
+    write_encrypted_json(metadata_path(data_home), state)
+    return {"tasks": len(records), "snapshots": len(snapshots), "encrypted": True}
+
+
+def confirmation_path(data_home: Path) -> Path:
+    return data_home / "state" / "confirmations.dpapi"
+
+
+def issue_confirmation_code(
+    data_home: Path,
+    task_fingerprint: str,
+    action: str,
+    backup_id: str,
+    state_fingerprint: str,
+    ttl_seconds: int = 600,
+) -> str:
+    if not 1 <= ttl_seconds <= 600:
+        raise DoctorError("ç¡®è®¤ç æœ‰æ•ˆæœŸä¸èƒ½è¶…è¿‡10åˆ†é’Ÿã€‚")
+    now = datetime.now(timezone.utc)
+    state = read_encrypted_json(confirmation_path(data_home), {"schema_version": 1, "records": []})
+    records = []
+    for item in state.get("records", []):
+        if not isinstance(item, dict) or item.get("used"):
+            continue
+        expires = _parse_timestamp(item.get("expires_at"))
+        if expires is not None and expires > now:
+            records.append(item)
+    code = f"{secrets.randbelow(10000):04d}"
+    salt = secrets.token_hex(16)
+    records.append({
+        "code_hash": bytes_sha256(f"{salt}:{code}".encode("ascii")),
+        "salt": salt,
+        "task_fingerprint": task_fingerprint,
+        "action": action,
+        "backup_id": backup_id,
+        "state_fingerprint": state_fingerprint,
+        "issued_at": utc_now(),
+        "expires_at": (now + timedelta(seconds=ttl_seconds)).isoformat().replace("+00:00", "Z"),
+        "used": False,
+    })
+    write_encrypted_json(confirmation_path(data_home), {"schema_version": 1, "records": records})
+    return code
+
+
+def consume_confirmation_code(
+    data_home: Path,
+    code: str,
+    task_fingerprint: str,
+    action: str,
+    backup_id: str,
+    state_fingerprint: str,
+) -> bool:
+    state = read_encrypted_json(confirmation_path(data_home), {"schema_version": 1, "records": []})
+    now = datetime.now(timezone.utc)
+    matched = False
+    for item in state.get("records", []):
+        if not isinstance(item, dict) or item.get("used"):
+            continue
+        expires = _parse_timestamp(item.get("expires_at"))
+        expected = bytes_sha256(f"{item.get('salt', '')}:{code}".encode("ascii", errors="ignore"))
+        bound = (
+            item.get("task_fingerprint") == task_fingerprint
+            and item.get("action") == action
+            and item.get("backup_id") == backup_id
+            and item.get("state_fingerprint") == state_fingerprint
+        )
+        if expires is not None and expires > now and secrets.compare_digest(str(item.get("code_hash")), expected) and bound:
+            item["used"] = True
+            matched = True
+            break
+    write_encrypted_json(confirmation_path(data_home), state)
+    return matched
+
+
+def register_recovery_relation(
+    data_home: Path,
+    source_fingerprint: str,
+    recovery_task_id: str,
+    scope: str,
+) -> bool:
+    """Record a recovery copy once; returns False for an existing source/scope pair."""
+    path = metadata_path(data_home)
+    state = read_encrypted_json(path, {"schema_version": 1})
+    relations = state.get("recovery_relations", [])
+    if not isinstance(relations, list):
+        raise UnsupportedSchema("æ¢å¤å‰¯æœ¬å…³ç³»æ ¼å¼ä¸å—æ”¯æŒã€‚")
+    for item in relations:
+        if (
+            isinstance(item, dict)
+            and item.get("source_fingerprint") == source_fingerprint
+            and item.get("scope") == scope
+        ):
+            return False
+    relations.append({
+        "source_fingerprint": source_fingerprint,
+        "recovery_task_id": recovery_task_id,
+        "scope": scope,
+        "recorded_at": utc_now(),
+    })
+    state.update({"schema_version": 1, "recovery_relations": relations})
+    write_encrypted_json(path, state)
+    return True
+
+
+def _is_reparse_point(path: Path) -> bool:
+    stat = path.lstat()
+    return bool(getattr(stat, "st_file_attributes", 0) & 0x400) or path.is_symlink()
+
+
+def validate_recovery_attachments(paths: list[Path], allowed_root: Path) -> dict[str, Any]:
+    root = allowed_root.resolve()
+    accepted: list[dict[str, Any]] = []
+    rejected: list[dict[str, str]] = []
+    total = 0
+    banned_suffixes = {".sqlite", ".db", ".jsonl", ".log", ".key", ".pem", ".pfx", ".p12"}
+    banned_names = {".env", "id_rsa", "id_ed25519"}
+    for source in paths:
+        try:
+            if _is_reparse_point(source):
+                raise DoctorError("é‡è§£æç‚¹æˆ–ç¬¦å·é“¾æ¥")
+            resolved = source.resolve(strict=True)
+            if not path_is_under(str(resolved), str(root)):
+                raise DoctorError("ä¸åœ¨å…è®¸ç›®å½•å†…")
+            if not resolved.is_file():
+                raise DoctorError("ä¸æ˜¯æ™®é€šæ–‡ä»¶")
+            if resolved.name.lower() in banned_names or resolved.suffix.lower() in banned_suffixes:
+                raise DoctorError("æ•æ„Ÿæˆ–å†…éƒ¨æ•°æ®ç±»å‹")
+            size = resolved.stat().st_size
+            if size > MAX_ATTACHMENT_BYTES:
+                raise DoctorError("å•ä¸ªæ–‡ä»¶è¶…è¿‡25MB")
+            if total + size > MAX_ATTACHMENT_BATCH_BYTES:
+                raise DoctorError("å•æ¬¡æ€»è®¡è¶…è¿‡100MB")
+            total += size
+            accepted.append({"name": resolved.name, "size": size})
+        except (OSError, DoctorError) as exc:
+            rejected.append({"name": source.name, "reason": redact_text(exc)})
+    return {"accepted": accepted, "rejected": rejected, "total_bytes": total}
+
+
+def redacted_mobile_title(title: str) -> str:
+    return "ä»»åŠ¡-" + bytes_sha256(title.encode("utf-8"))[:8]
+
+
+def mobile_rescue_check(codex_home: Path, hours: int = 24) -> dict[str, Any]:
+    if not 1 <= hours <= 168:
+        raise DoctorError("ç§»åŠ¨ç«¯åªè¯»æ£€æŸ¥èŒƒå›´å¿…é¡»åœ¨1åˆ°168å°æ—¶ä¹‹é—´ã€‚")
+    active, archived, _ = read_thread_inventory(discover_state_db(codex_home))
+    global_state = read_global_state(codex_home / ".codex-global-state.json") or {}
+    known = set(string_list(global_state.get("projectless-thread-ids")))
+    hints = global_state.get("thread-workspace-root-hints", {})
+    outputs = global_state.get("thread-projectless-output-directories", {})
+    project_roots = registered_project_roots(global_state)
+    cutoff = time.time() - hours * 3600
+    tasks: list[dict[str, Any]] = []
+    counts = {key: 0 for key in AUDIT_CATEGORIES}
+    for thread in [*active, *archived]:
+        if thread.updated_at < cutoff:
+            continue
+        issues: list[str] = []
+        if thread.archived and thread.missing_desktop_registration:
+            issues.append("archived_remote_threads")
+        if (
+            not thread.archived and thread.missing_desktop_registration
+            and thread.thread_id not in known
+            and not is_registered_project_path(thread.cwd, project_roots)
+        ):
+            issues.append("active_unmapped_projectless")
+        if thread.rollout_path and not Path(normalize_cwd(thread.rollout_path)).exists():
+            issues.append("mobile_source_missing")
+        if thread.thread_id in known:
+            hint = hints.get(thread.thread_id) if isinstance(hints, dict) else None
+            output = outputs.get(thread.thread_id) if isinstance(outputs, dict) else None
+            if (
+                is_registered_project_path(thread.cwd, project_roots)
+                or not isinstance(hint, str)
+                or not isinstance(output, str)
+                or not path_is_under(output, hint)
+            ):
+                issues.append("project_membership_mismatch")
+        for issue in issues:
+            counts[issue] += 1
+        if issues:
+            tasks.append({
+                "title": redacted_mobile_title(thread.title),
+                "updated_at": datetime.fromtimestamp(thread.updated_at, timezone.utc).isoformat().replace("+00:00", "Z"),
+                "issues": issues,
+            })
+    requires_confirmation = counts["archived_remote_threads"] > 0 or counts["project_membership_mismatch"] > 0
+    return result(
+        "rescue-check", "warning" if requires_confirmation else "repairable" if counts["active_unmapped_projectless"] else "healthy",
+        "Windows ä¸»æœºå·²å®Œæˆåªè¯»æ£€æŸ¥ã€‚" if tasks else "Windows ä¸»æœºåœ¨çº¿ï¼Œæœ€è¿‘è®°å½•æœªå‘ç°å¼‚å¸¸ã€‚",
+        host_online=True,
+        hours=hours,
+        counts=counts,
+        tasks=tasks,
+        body_included=False,
+        requires_confirmation=requires_confirmation,
+        confirmation_ttl_minutes=10,
+    )
+
+
+@contextmanager
+def process_lock(lock_path: Path, wait: bool = False) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    if handle.seek(0, os.SEEK_END) == 0:
+        handle.write(b"0")
+        handle.flush()
+    handle.seek(0)
+    if os.name == "nt":
+        mode = msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK
+        try:
+            msvcrt.locking(handle.fileno(), mode, 1)
+        except OSError as exc:
+            handle.close()
+            raise DoctorError("å¦ä¸€ä¸ª Codex Thread Doctor å®ä¾‹æ­£åœ¨è¿è¡Œã€‚") from exc
+    try:
+        yield
+    finally:
+        if os.name == "nt":
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        handle.close()
+
+
+def append_watch_log(log_path: Path, line: str, max_bytes: int = 2 * 1024 * 1024) -> None:
+    if log_path.exists() and log_path.stat().st_size >= max_bytes:
+        rotated = log_path.with_suffix(log_path.suffix + ".1")
+        rotated.unlink(missing_ok=True)
+        os.replace(log_path, rotated)
+    with log_path.open("a", encoding="utf-8", newline="\n") as log:
+        log.write(line.rstrip("\r\n") + "\n")
+
+
+def watch(codex_home: Path, data_home: Path, interval: float) -> None:
+    log_dir = data_home / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "watch.log"
+    with process_lock(data_home / "locks" / "watch.lock"):
+        append_watch_log(log_path, f"{utc_now()} watcher started interval={interval}")
+        conflict_streak = 0
+        paused_snapshot: FileSnapshot | None = None
+        while True:
+            try:
+                global_state_path = codex_home / ".codex-global-state.json"
+                if paused_snapshot is not None:
+                    current = file_snapshot(global_state_path)
+                    if snapshots_match(paused_snapshot, current):
+                        time.sleep(max(60.0, interval))
+                        continue
+                    paused_snapshot = None
+                    conflict_streak = 0
+                if consume_self_write(global_state_path) or consume_self_write(codex_home / "session_index.jsonl"):
+                    append_watch_log(log_path, f"{utc_now()} watcher ignored self write")
+                    time.sleep(interval)
+                    continue
+                report = audit(codex_home, data_home)
+                if watcher_safe_repair_available(report):
+                    if not codex_state_is_quiet(codex_home, min(1.0, interval / 2)):
+                        append_watch_log(log_path, f"{utc_now()} watcher deferred while Codex is active")
+                        time.sleep(interval)
+                        continue
+                    repaired = repair_indexes(codex_home, data_home)
+                    append_watch_log(
+                        log_path, f"{utc_now()} {json.dumps(repaired, ensure_ascii=False)}"
+                    )
+                update_metadata_snapshot(codex_home, data_home)
+                conflict_streak = 0
+            except LiveStateConflict as exc:
+                conflict_streak += 1
+                record_live_state_conflict(data_home)
+                append_watch_log(log_path, f"{utc_now()} {exc.code} attempt={conflict_streak}")
+                if conflict_streak >= 3:
+                    paused_snapshot = file_snapshot(codex_home / ".codex-global-state.json")
+                    append_watch_log(log_path, f"{utc_now()} {exc.code} cooldown_until_state_changes")
+            except Exception as exc:  # watcher must remain observable instead of silently dying
+                append_watch_log(
+                    log_path,
+                    f"{utc_now()} failed {type(exc).__name__}: {redact_text(exc)}",
+                )
+            time.sleep(interval)
+
+
+def watcher_safe_repair_available(report: dict[str, Any]) -> bool:
+    if report.get("status") != "repairable":
+        return False
+    findings = report.get("findings", {})
+    return any(int(findings.get(key, 0) or 0) > 0 for key in (
+        "catalog_missing_or_stale",
+        "session_index_missing_or_stale",
+        "safe_projectless_mappings",
+        "archived_catalog_entries",
+    ))
+
+
+WATCH_TASK_NAME = "Codex Thread Doctor Watch"
+
+
+def watcher_is_installed() -> bool:
+    if os.name != "nt":
+        return False
+    completed = subprocess.run(
+        ["schtasks.exe", "/Query", "/TN", WATCH_TASK_NAME],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return completed.returncode == 0
+
+
+def install_auto_protection(entry_path: Path, data_home: Path, interval: int = 15) -> dict[str, Any]:
+    if os.name != "nt":
+        raise UnsupportedSchema("è‡ªåŠ¨ä¿æŠ¤å®‰è£…ä»…æ”¯æŒ Windowsã€‚")
+    if not 5 <= interval <= 3600:
+        raise DoctorError("è‡ªåŠ¨ä¿æŠ¤æ£€æŸ¥é—´éš”å¿…é¡»åœ¨5åˆ°3600ç§’ä¹‹é—´ã€‚")
+    install_dir = data_home / "bin"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    if getattr(sys, "frozen", False):
+        installed = install_dir / "codex-thread-doctor.exe"
+        shutil.copy2(entry_path, installed)
+        command = [str(installed), "--watch", "--interval", str(interval)]
+    else:
+        installed = install_dir / "codex_thread_doctor.py"
+        shutil.copy2(Path(__file__), installed)
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        command = [str(pythonw if pythonw.exists() else Path(sys.executable)), str(installed), "watch", "--apply", "--interval", str(interval)]
+    task_command = subprocess.list2cmdline(command)
+    completed = subprocess.run(
+        [
+            "schtasks.exe", "/Create", "/TN", WATCH_TASK_NAME,
+            "/TR", task_command, "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if completed.returncode != 0:
+        raise DoctorError("æ— æ³•å®‰è£…å½“å‰ç”¨æˆ·çº§è‡ªåŠ¨ä¿æŠ¤ï¼š" + redact_text(completed.stderr or completed.stdout))
+    subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return result(
+        "install-watch", "healthy", "è‡ªåŠ¨ä¿æŠ¤å·²ä¸ºå½“å‰ Windows ç”¨æˆ·å¼€å¯ã€‚",
+        requires_admin=False, interval_seconds=interval,
+    )
+
+
+def add_common_paths(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--codex-home", type=Path, default=default_codex_home(), help="Codex data directory")
+    parser.add_argument("--data-home", type=Path, default=default_data_home(), help="Doctor backups/logs directory")
+    parser.add_argument("--workspace-root", type=Path, help="Projectless output workspace root")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    parser.add_argument("--output", type=Path, help="Also write a redacted JSON report")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="codex-thread-doctor", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    audit_parser = commands.add_parser("audit", help="Read-only task-index audit")
+    add_common_paths(audit_parser)
+
+    repair = commands.add_parser("repair-index", help="Repair derived task indexes")
+    add_common_paths(repair)
+    repair.add_argument("--apply", action="store_true", help="Required to modify Codex files")
+
+    diagnose = commands.add_parser("diagnose-uac", help="Read-only repeated-UAC diagnosis")
+    add_common_paths(diagnose)
+
+    fix = commands.add_parser("fix-uac", help="Apply a narrowly scoped UAC configuration fix")
+    add_common_paths(fix)
+    fix.add_argument("--apply", action="store_true", help="Required to modify config.toml")
+    fix.add_argument("--set-unelevated", action="store_true", help="Advanced: use unelevated Windows sandbox")
+    fix.add_argument(
+        "--accept-weaker-isolation", action="store_true",
+        help="Required acknowledgment when --set-unelevated is used",
+    )
+
+    restore = commands.add_parser("restore", help="Restore an automatic backup")
+    add_common_paths(restore)
+    restore.add_argument("--backup", required=True, help="Backup ID shown by a repair command")
+    restore.add_argument("--apply", action="store_true", help="Required to overwrite current files")
+
+    watcher = commands.add_parser("watch", help="Continuously audit and repair indexes")
+    add_common_paths(watcher)
+    watcher.add_argument("--apply", action="store_true", help="Required for automatic repairs")
+    watcher.add_argument("--interval", type=float, default=15.0, help="Seconds between checks (minimum 5)")
+
+    rescue = commands.add_parser("rescue-check", help="Read-only mobile rescue audit")
+    add_common_paths(rescue)
+    rescue.add_argument("--hours", type=int, default=24, help="Recent time window (1-168 hours)")
+
+    metadata = commands.add_parser("metadata-refresh", help="Refresh encrypted metadata snapshot")
+    add_common_paths(metadata)
+    metadata.add_argument("--apply", action="store_true", help="Required to write DPAPI metadata")
+    return parser
+
+
+def write_report(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def emit(payload: dict[str, Any], *, json_output: bool, output: Path | None) -> None:
+    if output:
+        write_report(output, payload)
+    if json_output:
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    print(f"[{payload['status']}] {payload['summary']}")
+    findings = payload.get("findings")
+    if isinstance(findings, dict):
+        for key, value in findings.items():
+            print(f"  {key}: {value}")
+    changes = payload.get("changes")
+    if isinstance(changes, dict):
+        for key, value in changes.items():
+            print(f"  {key}: {value}")
+    elif isinstance(changes, list):
+        for value in changes:
+            print(f"  changed: {value}")
+    if payload.get("backup_id"):
+        print(f"  backup_id: {payload['backup_id']}")
+    if payload.get("pre_restore_backup_id"):
+        print(f"  pre_restore_backup_id: {payload['pre_restore_backup_id']}")
+    if output:
+        print(f"  report_written: {output}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    json_output = bool(getattr(args, "json", False))
+    output = getattr(args, "output", None)
+    try:
+        codex_home = args.codex_home.expanduser().resolve()
+        data_home = args.data_home.expanduser().resolve()
+        workspace_root = getattr(args, "workspace_root", None)
+        if workspace_root is not None:
+            workspace_root = workspace_root.expanduser().resolve()
+        if args.command == "audit":
+            payload = audit(codex_home, data_home, workspace_root)
+        elif args.command == "repair-index":
+            if not args.apply:
+                raise DoctorError("repair-index æ˜¯ä¿®æ”¹å‘½ä»¤ï¼›è¯·å…ˆè¿è¡Œ auditï¼Œå†æ˜ç¡®æ·»åŠ  --applyã€‚")
+            if not codex_state_is_quiet(codex_home):
+                raise DoctorError("Codex ä»åœ¨è¿è¡Œæˆ–å ç”¨çŠ¶æ€æ–‡ä»¶ï¼›æœªåˆ›å»ºé”ã€å¤‡ä»½æˆ–ä¿®æ”¹ã€‚è¯·å®Œå…¨å…³é—­ Codex åé‡è¯•ã€‚")
+            with process_lock(data_home / "locks" / "repair.lock", wait=True):
+                payload = repair_indexes(codex_home, data_home, workspace_root)
+        elif args.command == "diagnose-uac":
+            payload = diagnose_uac(codex_home)
+        elif args.command == "fix-uac":
+            if not args.apply:
+                raise DoctorError("fix-uac æ˜¯ä¿®æ”¹å‘½ä»¤ï¼›è¯·å…ˆè¿è¡Œ diagnose-uacï¼Œå†æ˜ç¡®æ·»åŠ  --applyã€‚")
+            with process_lock(data_home / "locks" / "repair.lock", wait=True):
+                payload = fix_uac(
+                    codex_home, data_home,
+                    set_unelevated=args.set_unelevated,
+                    accept_weaker_isolation=args.accept_weaker_isolation,
+                )
+        elif args.command == "restore":
+            if not args.apply:
+                raise DoctorError("restore ä¼šè¦†ç›–å½“å‰æ–‡ä»¶ï¼›è¯·ç¡®è®¤å¤‡ä»½ç¼–å·å¹¶æ·»åŠ  --applyã€‚")
+            with process_lock(data_home / "locks" / "repair.lock", wait=True):
+                payload = restore_backup(codex_home, data_home, args.backup)
+        elif args.command == "watch":
+            if not args.apply:
+                raise DoctorError("watch ä¼šè‡ªåŠ¨ä¿®å¤ï¼›å¿…é¡»æ˜ç¡®æ·»åŠ  --applyã€‚")
+            watch(codex_home, data_home, max(5.0, args.interval))
+            return 0
+        elif args.command == "rescue-check":
+            payload = mobile_rescue_check(codex_home, args.hours)
+        elif args.command == "metadata-refresh":
+            if not args.apply:
+                raise DoctorError("metadata-refresh ä¼šå†™å…¥æœ¬æœº DPAPI å…ƒæ•°æ®ï¼›å¿…é¡»æ˜ç¡®æ·»åŠ  --applyã€‚")
+            details = update_metadata_snapshot(codex_home, data_home)
+            payload = result("metadata-refresh", "healthy", "åŠ å¯†å…ƒæ•°æ®å¿«ç…§å·²æ›´æ–°ã€‚", details=details)
+        else:
+            parser.error("unknown command")
+            return 40
+    except UnsupportedSchema as exc:
+        payload = result(
+            args.command,
+            "unsupported",
+            redact_text(exc),
+            next_steps=["ä¸è¦å¼ºè¡Œä¿®æ”¹ï¼›æäº¤è„±æ•æŠ¥å‘Š"],
+            privacy="redacted",
+        )
+    except (DoctorError, FileNotFoundError, PermissionError, sqlite3.Error, OSError, json.JSONDecodeError) as exc:
+        payload = result(
+            args.command,
+            "failed",
+            redact_text(exc),
+            next_steps=["å…³é—­ Codex åé‡è¯•ï¼Œæˆ–æäº¤è„±æ•æŠ¥å‘Š"],
+            privacy="redacted",
+            error_code=getattr(exc, "code", None),
+        )
+    emit(payload, json_output=json_output, output=output)
+    return EXIT_CODES.get(payload["status"], 40)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

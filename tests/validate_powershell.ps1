@@ -29,6 +29,7 @@ foreach ($Path in @((Join-Path $Root 'README.md'), $GuidePath)) {
 }
 
 $Guide = Get-Content -LiteralPath $GuidePath -Raw -Encoding UTF8
+$Advanced = Get-Content -LiteralPath (Join-Path $Root 'docs\advanced.md') -Raw -Encoding UTF8
 $RequiredCommands = @(
     '.\codex-thread-doctor-cli.exe audit',
     '.\codex-thread-doctor-cli.exe repair-index --apply',
@@ -40,15 +41,15 @@ $RequiredCommands = @(
     '.\uninstall.ps1 -PurgeData'
 )
 foreach ($Command in $RequiredCommands) {
-    if (-not $Guide.Contains($Command)) {
-        throw "Guide is missing documented command: $Command"
+    if (-not $Advanced.Contains($Command)) {
+        throw "Advanced guide is missing documented command: $Command"
     }
 }
 
-if ($Guide.Contains('.\codex-thread-doctor.exe audit')) {
-    throw 'The windowed EXE must not be documented as the console CLI.'
+if ($Guide.Contains('codex-thread-doctor-cli.exe')) {
+    throw 'The beginner guide must not expose CLI commands.'
 }
-if (($Guide -split "`n").Count -gt 140) {
+if (($Guide -split "`n").Count -gt 60) {
     throw 'The beginner guide has become too long.'
 }
 $Ci = Get-Content -LiteralPath (Join-Path $Root '.github\workflows\ci.yml') -Raw -Encoding UTF8
