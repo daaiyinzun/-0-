@@ -9,6 +9,11 @@ build/
 dist/
 *.spec
 *.exe
+*.zip
+*.7z
+*.bak
+*.backup
+*.dpapi
 SHA256SUMS.txt
 .test-*/
 *.sqlite

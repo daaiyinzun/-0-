@@ -9,7 +9,9 @@ $ErrorActionPreference = 'Stop'
 $DataRoot = Join-Path $env:LOCALAPPDATA 'CodexThreadDoctor'
 $InstallDir = Join-Path $DataRoot 'bin'
 $TaskName = 'Codex Thread Doctor Watch'
-$ExeSource = Join-Path $PSScriptRoot 'codex-thread-doctor.exe'
+$ExeSource = Join-Path $PSScriptRoot '双端对话记录修复器-0.4.0.exe'
+$LegacyExeSource = Join-Path $PSScriptRoot 'codex-thread-doctor.exe'
+$CliSource = Join-Path $PSScriptRoot 'codex-thread-doctor-cli.exe'
 $PySource = Join-Path $PSScriptRoot 'codex_thread_doctor.py'
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -17,6 +19,18 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 if (Test-Path -LiteralPath $ExeSource) {
     $Target = Join-Path $InstallDir 'codex-thread-doctor.exe'
     Copy-Item -LiteralPath $ExeSource -Destination $Target -Force
+    $Program = $Target
+    $WatchArguments = '--watch --interval {0}' -f $IntervalSeconds
+}
+elseif (Test-Path -LiteralPath $LegacyExeSource) {
+    $Target = Join-Path $InstallDir 'codex-thread-doctor.exe'
+    Copy-Item -LiteralPath $LegacyExeSource -Destination $Target -Force
+    $Program = $Target
+    $WatchArguments = '--watch --interval {0}' -f $IntervalSeconds
+}
+elseif (Test-Path -LiteralPath $CliSource) {
+    $Target = Join-Path $InstallDir 'codex-thread-doctor-cli.exe'
+    Copy-Item -LiteralPath $CliSource -Destination $Target -Force
     $Program = $Target
     $WatchArguments = 'watch --apply --interval {0}' -f $IntervalSeconds
 }
